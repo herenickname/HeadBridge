@@ -56,13 +56,20 @@ private final class HatorPlaybackActivityMonitor {
     }
 }
 
-private struct HatorRestoreProfile: Codable {
+struct HatorRestoreProfile: Codable {
     var spatial: Bool?
     var rgb: Bool?
     var microphoneMuted: Bool?
     var noiseMode: Int?
     var equalizerPreset: UInt8?
     var customEqualizer: [Int]?
+
+    /// Restore only after a confirmed readback, and never replay an unchanged
+    /// value: Phoenix 2 announces even redundant writes through voice prompts.
+    static func needsRestore<Value: Equatable>(_ saved: Value, current: Value?) -> Bool {
+        guard let current else { return false }
+        return current != saved
+    }
 
     var isEmpty: Bool {
         spatial == nil && rgb == nil && microphoneMuted == nil
@@ -170,13 +177,46 @@ final class HatorProvider: ObservableObject, HeadphoneProvider {
     var spatialEnabled: Bool? { spatialState.displayed }
     var spatialUpdatePending: Bool { spatialState.isPending }
     var canChangeSpatialAudio: Bool {
-        connectionState == .ready && audioRoute == .bluetooth
+        connectionState == .ready && connectionRoute == .bluetooth && audioRoute == .bluetooth
             && capabilities.contains(.spatialAudio) && spatialState.confirmed != nil
     }
     @Published private(set) var spatialControlError: String?
     @Published private(set) var rgbEnabled: Bool?
     @Published private(set) var microphoneMuted: Bool?
     @Published private(set) var audioRoute: HatorAudioRoute = .none
+    @Published private(set) var availableAudioRoutes: Set<HatorAudioRoute> = []
+
+    /// The headset's inferred connection, independent of the selected Mac output.
+    var connectionRoute: HatorAudioRoute {
+        HatorAudioRoute.connectionRoute(
+            available: availableAudioRoutes, active: audioRoute, radioMode: confirmedRadioMode
+        )
+    }
+
+    var hasWiredConnection: Bool { connectionRoute == .wiredUSB }
+
+    func canEdit(_ feature: HatorControlFeature) -> Bool {
+        guard connectionState == .ready, feature.supports(connectionRoute) else { return false }
+        switch feature {
+        case .noise: return capabilities.contains(.noiseControl) && noiseMode != nil
+        case .equalizer: return capabilities.contains(.equalizer) && equalizer != nil
+        case .spatial: return canChangeSpatialAudio
+        case .rgb: return rgbEnabled != nil
+        case .microphone: return microphoneMuted != nil
+        }
+    }
+
+    func unavailabilityHint(_ feature: HatorControlFeature) -> String? {
+        if !feature.supports(connectionRoute) { return feature.availabilityHint }
+        if !canEdit(feature) {
+            if connectionState != .ready { return "Waiting for the headset's control connection." }
+            if feature == .spatial && audioRoute != .bluetooth {
+                return "Select the Bluetooth audio output to change Spatial Audio."
+            }
+            return "Waiting for a confirmed value from the headset."
+        }
+        return nil
+    }
     @Published private(set) var confirmedRadioMode: HatorRadioMode?
     @Published private(set) var requestedRadioMode: HatorRadioMode?
     @Published private(set) var radioSwitchError: String?
@@ -184,7 +224,7 @@ final class HatorProvider: ObservableObject, HeadphoneProvider {
 
     var displayedRadioMode: HatorRadioMode? { requestedRadioMode ?? confirmedRadioMode }
     var canChangeRadioMode: Bool {
-        connectionState == .ready && confirmedRadioMode != nil && requestedRadioMode == nil
+        connectionState == .ready && connectionRoute.isWireless && confirmedRadioMode != nil && requestedRadioMode == nil
     }
 
     func isRadioModeAvailable(_ mode: HatorRadioMode) -> Bool {
@@ -300,10 +340,15 @@ final class HatorProvider: ObservableObject, HeadphoneProvider {
     }
 
     func updateAudioConnectedDevices(_ devices: [SystemAudioDevice]) {
-        let nowPresent = devices.contains(where: matches(audioDevice:))
-        guard nowPresent != hasAudioOutput else { return }
+        let routes = Set(devices.map(HatorAudioRoute.forDevice).filter { $0 != .none })
+        let wasWired = hasWiredConnection
+        let nowPresent = !routes.isEmpty
+        let presenceChanged = nowPresent != hasAudioOutput
+        guard routes != availableAudioRoutes || presenceChanged else { return }
+        availableAudioRoutes = routes
         hasAudioOutput = nowPresent
-        updateTransportAvailability()
+        updateEffectiveCapabilities()
+        if presenceChanged || wasWired != hasWiredConnection { updateTransportAvailability() }
     }
 
     func updateActiveAudioDevice(_ device: SystemAudioDevice?) {
@@ -317,7 +362,7 @@ final class HatorProvider: ObservableObject, HeadphoneProvider {
         playbackMonitor.observe(deviceID: next == .bluetooth ? device?.id : nil)
         guard next != audioRoute else { return }
         audioRoute = next
-        client.spatialWritesAllowed = next == .bluetooth
+        client.spatialWritesAllowed = next == .bluetooth && connectionRoute == .bluetooth
         if next != .bluetooth { client.cancelQueuedVendor(0x02) }
         updateEffectiveCapabilities()
         if next == .bluetooth, connectionState == .ready, restoreOnConnectEnabled,
@@ -332,7 +377,7 @@ final class HatorProvider: ObservableObject, HeadphoneProvider {
 
     private func updateTransportAvailability() {
         logger.notice("Control availability audio=\(self.hasAudioOutput) paired=\(self.hasPairedBluetoothDevice)")
-        if hasAudioOutput && hasPairedBluetoothDevice {
+        if hasAudioOutput && hasPairedBluetoothDevice && !hasWiredConnection {
             client.start()
         } else {
             client.stop()
@@ -341,7 +386,7 @@ final class HatorProvider: ObservableObject, HeadphoneProvider {
     }
 
     func refresh() {
-        if hasAudioOutput && hasPairedBluetoothDevice {
+        if hasAudioOutput && hasPairedBluetoothDevice && !hasWiredConnection {
             client.start()
             client.refresh()
         }
@@ -624,18 +669,18 @@ final class HatorProvider: ObservableObject, HeadphoneProvider {
     }
 
     func setRGB(_ enabled: Bool) {
-        guard connectionState == .ready, rgbEnabled != nil else { return }
+        guard canEdit(.rgb) else { return }
         client.setVendor(0x05, value: enabled ? 1 : 0)
     }
 
     func setMicrophoneMuted(_ enabled: Bool) {
-        guard connectionState == .ready, microphoneMuted != nil else { return }
+        guard canEdit(.microphone) else { return }
         client.setVendor(0x08, value: enabled ? 1 : 0)
     }
 
     private func applyConnection(_ state: HeadphoneConnectionState) {
         logger.notice("BLE connection state: \(state.title, privacy: .public)")
-        guard hasAudioOutput else { return }
+        guard hasAudioOutput, !hasWiredConnection else { return }
         connectionState = state
         if state != .ready {
             if radioHandoff != nil { radioHandoff?.reconnectObserved = true }
@@ -656,27 +701,33 @@ final class HatorProvider: ObservableObject, HeadphoneProvider {
                 pendingRestoreCodes.insert(0x02)
                 setSpatialAudio(spatial)
             }
-            if let rgb = storedProfile.rgb, rgbEnabled != nil {
+            if let rgb = storedProfile.rgb, HatorRestoreProfile.needsRestore(rgb, current: rgbEnabled), canEdit(.rgb) {
                 pendingRestoreCodes.insert(0x05)
                 setRGB(rgb)
             }
-            if let mute = storedProfile.microphoneMuted, microphoneMuted != nil {
+            if let mute = storedProfile.microphoneMuted, HatorRestoreProfile.needsRestore(mute, current: microphoneMuted), canEdit(.microphone) {
                 pendingRestoreCodes.insert(0x08)
                 setMicrophoneMuted(mute)
             }
             if let raw = storedProfile.noiseMode, let mode = HeadphoneNoiseMode(rawValue: raw),
-                supportedNoiseModes.contains(mode)
+                supportedNoiseModes.contains(mode), canEdit(.noise),
+                HatorRestoreProfile.needsRestore(mode, current: noiseMode)
             {
                 pendingRestoreSystem.insert(0x0D)
                 setNoiseMode(mode)
             }
-            if let mode = storedProfile.equalizerPreset, equalizer != nil,
-                equalizerPresets.contains(where: { $0.id == mode })
+            if let mode = storedProfile.equalizerPreset, let equalizer,
+                canEdit(.equalizer), equalizerPresets.contains(where: { $0.id == mode })
             {
-                if mode == 8, let values = storedProfile.customEqualizer {
+                if mode == 8, let values = storedProfile.customEqualizer,
+                    values.count == 10, values.allSatisfy(HatorDSP.editableRange.contains),
+                    HatorRestoreProfile.needsRestore(
+                        HatorEqualizerState(mode: 8, gains: values), current: equalizer
+                    )
+                {
                     pendingRestoreSystem.insert(0x04)
                     setCustomEqualizer(values)
-                } else if mode != 8 {
+                } else if mode != 8, mode != equalizer.mode {
                     pendingRestoreSystem.insert(0x04)
                     setEqualizerPreset(mode)
                 }
@@ -685,7 +736,7 @@ final class HatorProvider: ObservableObject, HeadphoneProvider {
     }
 
     private func applySnapshot(_ snapshot: HatorDeviceSnapshot) {
-        guard hasAudioOutput, client.connectedIdentifier != nil else { return }
+        guard hasAudioOutput, !hasWiredConnection, client.connectedIdentifier != nil else { return }
         batteryPercent = snapshot.batteryPercent
         noiseMode = snapshot.noiseMode
         supportedNoiseModes = snapshot.supportedNoiseModes
@@ -727,6 +778,7 @@ final class HatorProvider: ObservableObject, HeadphoneProvider {
             else { return }
             if verified {
                 confirmedRadioMode = target
+                updateEffectiveCapabilities()
                 radioHandoff?.verified = true
                 reconcileRadioAudioHandoff()
             } else {
@@ -804,7 +856,12 @@ final class HatorProvider: ObservableObject, HeadphoneProvider {
     }
 
     private func updateEffectiveCapabilities() {
-        capabilities = HatorAudioRoute.effectiveCapabilities(hardwareCapabilities, route: audioRoute)
+        capabilities = HatorAudioRoute.effectiveCapabilities(hardwareCapabilities, route: connectionRoute)
+        client.spatialWritesAllowed = connectionRoute == .bluetooth && audioRoute == .bluetooth
+        if !client.spatialWritesAllowed {
+            client.cancelQueuedVendor(0x02)
+            if spatialUpdatePending { cancelSpatialAudioOperation() }
+        }
     }
 
     private func clearPublishedValues() {

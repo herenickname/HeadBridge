@@ -3,6 +3,23 @@ import XCTest
 @testable import HeadBridge
 
 final class HatorProtocolTests: XCTestCase {
+    func testRestoreSkipsConfirmedMatchingAndUnknownValues() {
+        XCTAssertFalse(HatorRestoreProfile.needsRestore(false, current: false))
+        XCTAssertFalse(HatorRestoreProfile.needsRestore(true, current: true))
+        XCTAssertFalse(HatorRestoreProfile.needsRestore(false, current: nil))
+        XCTAssertTrue(HatorRestoreProfile.needsRestore(false, current: true))
+        XCTAssertTrue(HatorRestoreProfile.needsRestore(true, current: false))
+        XCTAssertFalse(HatorRestoreProfile.needsRestore(HeadphoneNoiseMode.noiseCancellation, current: .noiseCancellation))
+        XCTAssertTrue(HatorRestoreProfile.needsRestore(HeadphoneNoiseMode.noiseCancellation, current: .off))
+        let gains = Array(repeating: 0, count: 10)
+        let saved = HatorEqualizerState(mode: 8, gains: gains)
+        XCTAssertFalse(HatorRestoreProfile.needsRestore(saved, current: saved))
+        XCTAssertTrue(HatorRestoreProfile.needsRestore(saved, current: HatorEqualizerState(mode: 0, gains: gains)))
+        var different = gains
+        different[3] = 1
+        XCTAssertTrue(HatorRestoreProfile.needsRestore(saved, current: HatorEqualizerState(mode: 8, gains: different)))
+    }
+
     func testRadioModeUsesVerifiedPhoenix2FF07Values() {
         XCTAssertEqual(HatorRadioMode(rawValue: 0), .bluetooth)
         XCTAssertEqual(HatorRadioMode(rawValue: 1), .dongle)
@@ -470,9 +487,12 @@ final class HatorProtocolTests: XCTestCase {
             )
         }
 
-        // When one HATOR endpoint is the default, its row remains selected.
-        XCTAssertEqual(visible(bluetooth.id, mode: .dongle).map(\.id), [103, 101, 104])
-        XCTAssertEqual(visible(dongle.id, mode: .bluetooth).map(\.id), [103, 102, 104])
+        // A verified physical radio mode wins over a stale Mac route.
+        XCTAssertEqual(visible(bluetooth.id, mode: .dongle).map(\.id), [103, 102, 104])
+        XCTAssertEqual(visible(dongle.id, mode: .bluetooth).map(\.id), [103, 101, 104])
+        // Without hardware readback, the selected wireless route wins.
+        XCTAssertEqual(visible(bluetooth.id, mode: nil).map(\.id), [103, 101, 104])
+        XCTAssertEqual(visible(dongle.id, mode: nil).map(\.id), [103, 102, 104])
 
         // With a different default, pick the actual radio route for the
         // one visible HATOR row, not an inactive paired endpoint.
@@ -496,7 +516,7 @@ final class HatorProtocolTests: XCTestCase {
         )
     }
 
-    func testMenuGroupsOnlyWirelessButPreservesSelectableWiredUSB() {
+    func testMenuGroupsAllThreeRoutesAndPrefersConnectedWiredUSB() {
         let usbPrefix = "AppleUSBAudioEngine:Jieli Technology:USB Composite Device:"
         let bt = SystemAudioDevice(
             id: 101, uid: "HATOR-BT", name: "HATOR PHOENIX 2",
@@ -521,31 +541,59 @@ final class HatorProtocolTests: XCTestCase {
             ).map(\.id)
         }
 
-        // The one wireless row follows the selected Bluetooth/dongle route.
-        // The separate wired row always stays visible/selectable.
-        XCTAssertEqual(visible(selected: bt.id, mode: .dongle), [104, 101, 103])
-        XCTAssertEqual(visible(selected: dongle.id, mode: .bluetooth), [104, 102, 103])
-        XCTAssertEqual(visible(selected: wired.id, mode: .dongle), [104, 102, 103])
-        XCTAssertEqual(visible(selected: wired.id, mode: .bluetooth), [104, 101, 103])
-        XCTAssertEqual(visible(selected: speakers.id, mode: nil), [104, 101, 103])
+        // The headset switches to wired mode on USB attachment, even if
+        // macOS still uses the dongle. One row always selects the wired output.
+        XCTAssertEqual(visible(selected: bt.id, mode: .dongle), [104, 103])
+        XCTAssertEqual(visible(selected: dongle.id, mode: .bluetooth), [104, 103])
+        XCTAssertEqual(visible(selected: wired.id, mode: .dongle), [104, 103])
+        XCTAssertEqual(visible(selected: wired.id, mode: .bluetooth), [104, 103])
+        XCTAssertEqual(visible(selected: speakers.id, mode: nil), [104, 103])
 
         XCTAssertEqual(
             MenuAudioOutputGrouping.displayName(wired, among: devices),
-            "HATOR PHOENIX 2 · Wired USB-C"
+            "HATOR PHOENIX 2 · USB"
         )
         XCTAssertEqual(
             MenuAudioOutputGrouping.displayName(dongle, among: devices),
-            "HATOR PHOENIX 2 · 2.4 GHz dongle"
+            "HATOR PHOENIX 2 · Dongle"
         )
         XCTAssertEqual(
             MenuAudioOutputGrouping.displayName(bt, among: [speakers, bt, dongle]),
-            "HATOR PHOENIX 2"
+            "HATOR PHOENIX 2 · Bluetooth"
         )
         XCTAssertEqual(
             MenuAudioOutputGrouping.visibleOutputs(
                 [wired, dongle], selectedID: wired.id, hatorRadioMode: .dongle
-            ).map(\.id), [103, 102]
+            ).map(\.id), [103]
         )
+    }
+
+    func testHatorConnectionModeAndControlAvailability() {
+        XCTAssertEqual(HatorAudioRoute.connectionRoute(
+            available: [.wiredUSB, .usbDongle, .bluetooth], active: .usbDongle, radioMode: .dongle
+        ), .wiredUSB)
+        XCTAssertEqual(HatorAudioRoute.connectionRoute(
+            available: [.wiredUSB], active: .none, radioMode: nil
+        ), .wiredUSB)
+        XCTAssertEqual(HatorAudioRoute.connectionRoute(
+            available: [.usbDongle, .bluetooth], active: .bluetooth, radioMode: .dongle
+        ), .usbDongle)
+        XCTAssertEqual(HatorAudioRoute.connectionRoute(
+            available: [.usbDongle, .bluetooth], active: .none, radioMode: .bluetooth
+        ), .bluetooth)
+        XCTAssertEqual(HatorAudioRoute.connectionRoute(
+            available: [.usbDongle], active: .none, radioMode: nil
+        ), .usbDongle)
+        XCTAssertEqual(HatorAudioRoute.connectionRoute(
+            available: [], active: .usbDongle, radioMode: .dongle
+        ), .none)
+        for feature in HatorControlFeature.allCases {
+            XCTAssertTrue(feature.supports(.bluetooth))
+            XCTAssertFalse(feature.supports(.wiredUSB))
+            XCTAssertFalse(feature.supports(.none))
+            XCTAssertEqual(feature.supports(.usbDongle), feature != .spatial)
+        }
+        XCTAssertEqual(HatorControlFeature.spatial.availabilityHint, "Available in Bluetooth mode.")
     }
 
     func testHandoffNeverConfusesWiredUSBWithDongle() {

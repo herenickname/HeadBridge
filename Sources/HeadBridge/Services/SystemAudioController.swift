@@ -264,6 +264,14 @@ final class SystemAudioController: ObservableObject {
 
     /// Core Audio PCM format exposed by macOS, not the radio-link codec.
     static func outputFormat(for device: SystemAudioDevice) -> String? {
+        audioFormat(for: device, scope: kAudioDevicePropertyScopeOutput)
+    }
+
+    static func inputFormat(for device: SystemAudioDevice) -> String? {
+        audioFormat(for: device, scope: kAudioDevicePropertyScopeInput)
+    }
+
+    private static func audioFormat(for device: SystemAudioDevice, scope: AudioObjectPropertyScope) -> String? {
         var rateAddress = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyNominalSampleRate,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -303,6 +311,7 @@ final class SystemAudioController: ObservableObject {
         }
 
         let rateText = String(format: "%.1f", rate / 1_000)
+        if channels == 1 { return "\(rateText) kHz · mono" }
         if channels == 2 { return "\(rateText) kHz · stereo" }
         if channels > 0 { return "\(rateText) kHz · \(channels) channels" }
         return "\(rateText) kHz"

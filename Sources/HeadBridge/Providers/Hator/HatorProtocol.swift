@@ -36,7 +36,7 @@ enum HatorRadioMode: UInt8, CaseIterable, Identifiable {
 }
 
 /// Audio output selection is independent of the authenticated BLE control link.
-enum HatorAudioRoute: Equatable {
+enum HatorAudioRoute: Hashable {
     case bluetooth
     case usbDongle
     case wiredUSB
@@ -51,6 +51,38 @@ enum HatorAudioRoute: Equatable {
         case .wiredUSB: "Wired USB-C"
         case .none: "Unavailable"
         }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .bluetooth: "Bluetooth"
+        case .usbDongle: "Dongle"
+        case .wiredUSB: "USB"
+        case .none: "Unavailable"
+        }
+    }
+
+    /// Cable attachment takes priority: on Phoenix 2, connecting the USB data
+    /// cable enters wired mode even if macOS keeps sending audio to the receiver.
+    static func preferredDevice(
+        _ devices: [SystemAudioDevice], selectedID: AudioDeviceID?, radioMode: HatorRadioMode?
+    ) -> SystemAudioDevice? {
+        let candidates = devices.filter { forDevice($0) != .none }
+        return candidates.first { forDevice($0) == .wiredUSB }
+            ?? radioMode.flatMap { mode in candidates.first { forDevice($0) == mode.audioRoute } }
+            ?? candidates.first { $0.id == selectedID }
+            ?? candidates.first { forDevice($0) == .bluetooth }
+            ?? candidates.first
+    }
+
+    static func connectionRoute(
+        available: Set<Self>, active: Self, radioMode: HatorRadioMode?
+    ) -> Self {
+        if available.contains(.wiredUSB) { return .wiredUSB }
+        guard !available.isEmpty else { return .none }
+        if let radioMode { return radioMode.audioRoute }
+        if available.contains(active), active != .none { return active }
+        return available.contains(.bluetooth) ? .bluetooth : .usbDongle
     }
 
     static func forDevice(_ device: SystemAudioDevice) -> Self {
@@ -80,6 +112,24 @@ enum HatorAudioRoute: Equatable {
             result.remove(.spatialAudio)
         }
         return result
+    }
+}
+
+/// Known availability of HeadBridge's verified vendor controls, not every
+/// function the headset might implement internally. Unknown live values never
+/// make a control writable.
+enum HatorControlFeature: CaseIterable {
+    case noise, equalizer, spatial, rgb, microphone
+
+    func supports(_ route: HatorAudioRoute) -> Bool {
+        switch self {
+        case .spatial: route == .bluetooth
+        default: route.isWireless
+        }
+    }
+
+    var availabilityHint: String {
+        self == .spatial ? "Available in Bluetooth mode." : "Available in Bluetooth and Dongle modes."
     }
 }
 

@@ -4,62 +4,69 @@ import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// The native segmented control supports disabling an individual transport.
-/// A SwiftUI segmented Picker only reliably disables the entire control.
-private struct HatorRadioModePicker: NSViewRepresentable {
-    let selected: HatorRadioMode?
+/// Native segments support both per-option availability and a genuinely
+/// unselected state when the headset has not reported its current value.
+private struct HatorModePicker<Mode: Equatable>: NSViewRepresentable {
+    let label: String
+    let options: [Mode]
+    let selected: Mode?
     let canChange: Bool
-    let dongleAvailable: Bool
-    let onSelect: (HatorRadioMode) -> Void
+    let title: (Mode) -> String
+    var optionEnabled: (Mode) -> Bool = { _ in true }
+    var optionTooltip: (Mode) -> String? = { _ in nil }
+    let onSelect: (Mode) -> Void
 
     func makeNSView(context: Context) -> NSSegmentedControl {
         let control = NSSegmentedControl(
-            labels: HatorRadioMode.allCases.map(\.title),
+            labels: options.map(title),
             trackingMode: .selectOne,
             target: context.coordinator,
             action: #selector(Coordinator.didSelect(_:))
         )
         control.segmentStyle = .rounded
         control.segmentDistribution = .fillEqually
-        control.setAccessibilityLabel("Wireless mode")
         control.setContentHuggingPriority(.defaultLow, for: .horizontal)
         return control
     }
 
     func updateNSView(_ control: NSSegmentedControl, context: Context) {
+        context.coordinator.options = options
         context.coordinator.onSelect = onSelect
+        control.setAccessibilityLabel(label)
+        control.segmentCount = options.count
         control.isEnabled = canChange
-        for (index, mode) in HatorRadioMode.allCases.enumerated() {
-            let available = mode == .bluetooth || dongleAvailable
-            control.setEnabled(canChange && available, forSegment: index)
-            control.setToolTip(
-                available ? nil : "Connect the 2.4 GHz USB dongle first.",
-                forSegment: index
-            )
+        for (index, mode) in options.enumerated() {
+            control.setLabel(title(mode), forSegment: index)
+            control.setEnabled(canChange && optionEnabled(mode), forSegment: index)
+            control.setToolTip(optionTooltip(mode), forSegment: index)
+            control.setSelected(false, forSegment: index)
         }
-        control.selectedSegment =
-            selected.flatMap {
-                HatorRadioMode.allCases.firstIndex(of: $0)
-            } ?? -1
+        if let selected, let index = options.firstIndex(of: selected) {
+            control.selectedSegment = index
+        } else {
+            control.selectedSegment = -1
+        }
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onSelect: onSelect)
+        Coordinator(options: options, onSelect: onSelect)
     }
 
     final class Coordinator: NSObject {
-        var onSelect: (HatorRadioMode) -> Void
+        var options: [Mode]
+        var onSelect: (Mode) -> Void
 
-        init(onSelect: @escaping (HatorRadioMode) -> Void) {
+        init(options: [Mode], onSelect: @escaping (Mode) -> Void) {
+            self.options = options
             self.onSelect = onSelect
         }
 
         @objc func didSelect(_ sender: NSSegmentedControl) {
             let index = sender.selectedSegment
-            guard index >= 0, index < HatorRadioMode.allCases.count,
+            guard sender.isEnabled, options.indices.contains(index),
                 sender.isEnabled(forSegment: index)
             else { return }
-            onSelect(HatorRadioMode.allCases[index])
+            onSelect(options[index])
         }
     }
 }
@@ -156,7 +163,11 @@ struct HeadphoneProviderSidebarSnapshot: Equatable {
             activeID == pairedID
             || activeID == "mac:\(pairedID)"
             || BluetoothDeviceNameMatcher.matches(provider.connectedName, device.name)
-        state = representsActiveDevice ? provider.connectionState : .idle
+        if representsActiveDevice, let hator = provider as? HatorProvider, hator.hasWiredConnection {
+            state = .ready
+        } else {
+            state = representsActiveDevice ? provider.connectionState : .idle
+        }
         battery = state == .ready ? provider.batteryPercent : nil
     }
 }
@@ -229,6 +240,7 @@ private final class GenericProviderSettingsObserver: ObservableObject {
 
 private struct GenericProviderSettingsView: View {
     @EnvironmentObject private var systemAudio: SystemAudioController
+    @EnvironmentObject private var settings: AppSettings
     @StateObject private var observer: GenericProviderSettingsObserver
     let deviceName: String
 
@@ -239,17 +251,26 @@ private struct GenericProviderSettingsView: View {
 
     private var provider: any HeadphoneProvider { observer.provider }
 
+    private var wiredHator: Bool { (provider as? HatorProvider)?.hasWiredConnection == true }
+
     var body: some View {
         VStack(spacing: 0) {
             DeviceDetailHeader(
                 name: provider.connectionState == .ready ? provider.connectedName : deviceName,
                 vendor: provider.vendorName,
-                state: provider.connectionState,
+                state: wiredHator ? .ready : provider.connectionState,
                 battery: provider.batteryPercent,
                 isCharging: provider.isCharging,
                 codec: provider.codecName
             ) {
-                if provider.connectionState.isConnecting {
+                if wiredHator {
+                    Button {
+                        systemAudio.refresh()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .help("Refresh USB audio information")
+                } else if provider.connectionState.isConnecting {
                     ProgressView().controlSize(.small)
                 } else if provider.connectionState == .ready {
                     Button {
@@ -267,40 +288,28 @@ private struct GenericProviderSettingsView: View {
             Form {
                 Section("Connection") {
                     if let hator = provider as? HatorProvider {
-                        if hator.audioRoute == .wiredUSB {
-                            LabeledContent("Audio connection", value: "Wired USB-C")
-                            Text(
-                                "USB-C audio is active. Wireless controls need a separate BLE connection; a cable cannot be selected remotely."
-                            )
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        }
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Wireless mode")
-                            HatorRadioModePicker(
-                                selected: hator.displayedRadioMode,
-                                canChange: hator.canChangeRadioMode,
-                                dongleAvailable: hator.isRadioModeAvailable(.dongle),
-                                onSelect: hator.setRadioMode
-                            )
-                            .frame(maxWidth: .infinity)
-                        }
-                        if hator.requestedRadioMode != nil {
-                            HStack(spacing: 8) {
-                                ProgressView().controlSize(.small)
-                                Text("Switching headset and checking macOS audio…")
+                        if hator.hasWiredConnection {
+                            LabeledContent("Connection mode", value: "USB")
+                        } else {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Wireless mode")
+                                HatorModePicker(
+                                    label: "Wireless mode",
+                                    options: HatorRadioMode.allCases,
+                                    selected: hator.displayedRadioMode,
+                                    canChange: hator.canChangeRadioMode,
+                                    title: { $0.title },
+                                    optionEnabled: hator.isRadioModeAvailable,
+                                    optionTooltip: { mode in
+                                        hator.isRadioModeAvailable(mode) ? nil : "Connect the 2.4 GHz USB dongle first."
+                                    },
+                                    onSelect: hator.setRadioMode
+                                )
+                                .frame(maxWidth: .infinity)
                             }
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        } else if hator.displayedRadioMode == nil,
-                            hator.connectionState == .ready
-                        {
-                            Text("Reading wireless mode from the headset…")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        if let error = hator.radioSwitchError {
-                            Text(error).font(.caption).foregroundStyle(.orange)
+                            if let error = hator.radioSwitchError {
+                                Text(error).font(.caption).foregroundStyle(.orange)
+                            }
                         }
                     }
 
@@ -316,57 +325,53 @@ private struct GenericProviderSettingsView: View {
                 }
 
                 if let hator = provider as? HatorProvider {
-                    if hator.capabilities.contains(.spatialAudio), let spatial = hator.spatialEnabled {
-                        Section("Spatial Audio") {
-                            Toggle(
-                                "Spatial Audio",
-                                isOn: Binding(
-                                    get: { hator.spatialEnabled ?? spatial },
-                                    set: { hator.setSpatialAudio($0) }
-                                )
-                            )
-                            .disabled(!hator.canChangeSpatialAudio)
-                            .help("HeadBridge briefly plays silence over Bluetooth if needed.")
-                            if let error = hator.spatialControlError {
-                                Text(error)
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                            }
+                    Section("Spatial Audio") {
+                        hatorSetting(hator, feature: .spatial) {
+                            Toggle("Spatial Audio", isOn: Binding(
+                                get: { hator.spatialEnabled ?? false },
+                                set: hator.setSpatialAudio
+                            ))
+                        }
+                        if let error = hator.spatialControlError {
+                            Text(error).font(.caption).foregroundStyle(.orange)
                         }
                     }
-                    if hator.rgbEnabled != nil || hator.microphoneMuted != nil {
-                        Section("Headset Controls") {
-                            if let rgb = hator.rgbEnabled {
-                                Toggle(
-                                    "RGB lighting",
-                                    isOn: Binding(
-                                        get: { hator.rgbEnabled ?? rgb },
-                                        set: { hator.setRGB($0) }
-                                    ))
-                            }
-                            if let muted = hator.microphoneMuted {
-                                Toggle(
-                                    "Mute microphone",
-                                    isOn: Binding(
-                                        get: { hator.microphoneMuted ?? muted },
-                                        set: { hator.setMicrophoneMuted($0) }
-                                    ))
-                            }
+                    Section("Headset Controls") {
+                        hatorSetting(hator, feature: .rgb) {
+                            Toggle("RGB lighting", isOn: Binding(
+                                get: { hator.rgbEnabled ?? false },
+                                set: hator.setRGB
+                            ))
+                        }
+                        hatorSetting(hator, feature: .microphone) {
+                            Toggle("Mute microphone", isOn: Binding(
+                                get: { hator.microphoneMuted ?? false },
+                                set: hator.setMicrophoneMuted
+                            ))
                         }
                     }
-                    if hator.capabilities.contains(.equalizer) {
-                        Section("Equalizer") {
+                    Section("Equalizer") {
+                        hatorSetting(hator, feature: .equalizer) {
                             HatorEqualizerEditor(provider: hator)
                         }
                     }
-                    if let mode = hator.noiseMode, !hator.capabilities.contains(.noiseControl) {
-                        Section("Noise Control") {
-                            LabeledContent("Current mode", value: mode.title)
+                    Section("Noise Control") {
+                        hatorSetting(hator, feature: .noise) {
+                            LabeledContent("Mode") {
+                                HatorModePicker(
+                                    label: "Noise control mode",
+                                    options: [HeadphoneNoiseMode.off, .noiseCancellation, .ambient],
+                                    selected: hator.noiseMode,
+                                    canChange: hator.canEdit(.noise),
+                                    title: { $0.title },
+                                    optionEnabled: { hator.supportedNoiseModes.contains($0) },
+                                    onSelect: hator.setNoiseMode
+                                )
+                                .frame(maxWidth: .infinity)
+                            }
                         }
                     }
-                }
-
-                if provider.capabilities.contains(.noiseControl) {
+                } else if provider.capabilities.contains(.noiseControl) {
                     Section("Noise Control") {
                         Picker(
                             "Mode",
@@ -383,51 +388,30 @@ private struct GenericProviderSettingsView: View {
                     }
                 }
 
-                Section("Status") {
-                    LabeledContent("Connection") {
-                        Text(provider.connectionState.title).foregroundStyle(.secondary)
-                    }
-                    if let battery = provider.batteryPercent {
-                        LabeledContent("Battery") {
-                            HStack(spacing: 5) {
-                                Image(systemName: HeadphoneBatterySymbol.name(for: battery))
-                                if provider.isCharging == true { Image(systemName: "bolt.fill") }
-                                Text("\(battery)%").monospacedDigit()
-                            }
-                        }
-                    }
-                    if let codec = provider.codecName {
-                        LabeledContent("Codec") { Text(codec).foregroundStyle(.secondary) }
-                    }
-                    if let hator = provider as? HatorProvider {
-                        if hator.audioRoute != .none {
-                            LabeledContent("Active Mac audio", value: hator.audioRoute.title)
-                        }
-                        if let mode = hator.displayedRadioMode {
-                            LabeledContent("Wireless transport", value: mode.title)
-                            if let output = systemAudio.devices.first(where: {
-                                HatorAudioRoute.forDevice($0) == mode.audioRoute
-                            }) {
-                                LabeledContent("macOS output") {
-                                    Text(systemAudio.defaultDeviceID == output.id ? "Selected" : "Available")
-                                        .foregroundStyle(.secondary)
-                                }
-                                if let format = SystemAudioController.outputFormat(for: output) {
-                                    LabeledContent("macOS output format", value: format)
-                                }
-                            }
-                            if mode == .bluetooth {
-                                LabeledContent("Active Bluetooth codec", value: "Not exposed by macOS")
-                                LabeledContent("Headset supports", value: "SBC, AAC, LDAC")
-                            } else {
-                                LabeledContent("2.4 GHz radio codec", value: "Not reported by dongle")
-                            }
-                        }
-                        if let volume = hator.deviceVolumeRaw {
+                if let hator = provider as? HatorProvider {
+                    hatorAudioSection(hator)
+
+                    if settings.developerModeEnabled, let volume = hator.deviceVolumeRaw {
+                        Section("Diagnostics") {
                             LabeledContent("Headset volume (raw)", value: String(volume))
                         }
-                        if let preset = hator.equalizerPresets.first(where: { $0.id == hator.equalizer?.mode }) {
-                            LabeledContent("EQ preset", value: preset.title)
+                    }
+                } else {
+                    Section("Status") {
+                        LabeledContent("Connection") {
+                            Text(provider.connectionState.title).foregroundStyle(.secondary)
+                        }
+                        if let battery = provider.batteryPercent {
+                            LabeledContent("Battery") {
+                                HStack(spacing: 5) {
+                                    Image(systemName: HeadphoneBatterySymbol.name(for: battery))
+                                    if provider.isCharging == true { Image(systemName: "bolt.fill") }
+                                    Text("\(battery)%").monospacedDigit()
+                                }
+                            }
+                        }
+                        if let codec = provider.codecName {
+                            LabeledContent("Codec") { Text(codec).foregroundStyle(.secondary) }
                         }
                     }
                 }
@@ -445,6 +429,52 @@ private struct GenericProviderSettingsView: View {
         }
         .navigationTitle(provider.vendorName)
     }
+    @ViewBuilder
+    private func hatorAudioSection(_ hator: HatorProvider) -> some View {
+        let route = hator.connectionRoute
+        let outputFormat = systemAudio.devices.first {
+            HatorAudioRoute.forDevice($0) == route
+        }.flatMap(SystemAudioController.outputFormat(for:))
+        let microphoneFormat = route == .wiredUSB
+            ? systemAudio.inputDevices.first {
+                HatorAudioRoute.forDevice($0) == .wiredUSB
+            }.flatMap(SystemAudioController.inputFormat(for:))
+            : nil
+
+        if route != .none,
+            outputFormat != nil || microphoneFormat != nil || route == .bluetooth
+        {
+            Section("Audio — \(route.shortTitle)") {
+                if let outputFormat {
+                    LabeledContent("Output format", value: outputFormat)
+                }
+                if let microphoneFormat {
+                    LabeledContent("Microphone format", value: microphoneFormat)
+                }
+                if route == .bluetooth {
+                    LabeledContent("Supported codecs", value: "SBC, AAC, LDAC")
+                }
+            }
+        }
+    }
+
+    private func hatorSetting<Control: View>(
+        _ hator: HatorProvider, feature: HatorControlFeature,
+        @ViewBuilder control: () -> Control
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            control()
+                .disabled(!hator.canEdit(feature))
+                .opacity(hator.canEdit(feature) ? 1 : 0.55)
+                .help(hator.unavailabilityHint(feature) ?? "")
+            if let hint = hator.unavailabilityHint(feature) {
+                Text(hint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
 }
 
 @MainActor
@@ -458,12 +488,15 @@ private struct HatorEqualizerEditor: View {
             Picker(
                 "Preset",
                 selection: Binding(
-                    get: { provider.equalizer?.mode ?? 0 },
-                    set: { provider.setEqualizerPreset($0) }
+                    get: { provider.equalizer?.mode },
+                    set: { if let mode = $0 { provider.setEqualizerPreset(mode) } }
                 )
             ) {
+                if provider.equalizer == nil {
+                    Text("Unknown").tag(nil as UInt8?)
+                }
                 ForEach(provider.equalizerPresets) { preset in
-                    Text(preset.title).tag(preset.id)
+                    Text(preset.title).tag(Optional(preset.id))
                 }
             }
 
@@ -486,7 +519,7 @@ private struct HatorEqualizerEditor: View {
                             }
                         ), in: Double(HatorDSP.editableRange.lowerBound)...Double(HatorDSP.editableRange.upperBound),
                         step: 1)
-                    Text(String(format: "%+d", Int(draft[index])))
+                    Text(provider.equalizer == nil ? "—" : String(format: "%+d", Int(draft[index])))
                         .monospacedDigit()
                         .font(.caption)
                         .frame(width: 32, alignment: .trailing)
@@ -511,12 +544,13 @@ private struct HatorEqualizerEditor: View {
                 .foregroundStyle(.orange)
             }
             Text(
-                "Settings are confirmed by a fresh device read. EQ effect through USB audio has not yet been verified."
+                "Changes are confirmed by a fresh device read."
             )
             .font(.caption)
             .foregroundStyle(.secondary)
         }
         .onAppear(perform: syncDraft)
+        .onChange(of: provider.connectionRoute) { _, _ in syncDraft() }
         .onChange(of: provider.equalizerPresets) { _, _ in
             if !hasEdits { syncDraft() }
         }
@@ -634,22 +668,28 @@ private struct GeneralSettingsView: View {
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
-                Toggle(
-                    "Automatically check for updates",
-                    isOn: Binding(
-                        get: { updates.automaticallyChecksForUpdates },
-                        set: { updates.setAutomaticallyChecksForUpdates($0) }
-                    ))
-                Toggle(
-                    "Automatically download and install updates",
-                    isOn: Binding(
-                        get: { updates.automaticallyDownloadsUpdates },
-                        set: { updates.setAutomaticallyDownloadsUpdates($0) }
+                if updates.updatesAvailable {
+                    Toggle(
+                        "Automatically check for updates",
+                        isOn: Binding(
+                            get: { updates.automaticallyChecksForUpdates },
+                            set: { updates.setAutomaticallyChecksForUpdates($0) }
+                        ))
+                    Toggle(
+                        "Automatically download and install updates",
+                        isOn: Binding(
+                            get: { updates.automaticallyDownloadsUpdates },
+                            set: { updates.setAutomaticallyDownloadsUpdates($0) }
+                        )
                     )
-                )
-                .disabled(!updates.automaticallyChecksForUpdates)
-                Button("Check for Updates…") {
-                    updates.checkForUpdates()
+                    .disabled(!updates.automaticallyChecksForUpdates)
+                    Button("Check for Updates…") {
+                        updates.checkForUpdates()
+                    }
+                } else {
+                    Text("Updates are disabled for local development builds.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
 

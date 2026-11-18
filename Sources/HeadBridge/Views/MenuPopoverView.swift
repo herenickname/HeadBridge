@@ -2,25 +2,23 @@ import AppKit
 import CoreAudio
 import SwiftUI
 
-/// The Bluetooth endpoint and 2.4 GHz receiver are two routes for one
-/// wireless headset. Only these two collapse into one menu row; direct wired
-/// USB-C audio remains an independently selectable output.
+/// A Phoenix 2 is one physical headset even when all three audio endpoints
+/// are enumerated. Only positively identified HATOR routes are grouped.
 enum MenuAudioOutputGrouping {
+    enum RowID: Hashable {
+        case hator
+        case device(AudioDeviceID)
+    }
+
+    static func rowID(_ device: SystemAudioDevice) -> RowID {
+        HatorAudioRoute.forDevice(device) == .none ? .device(device.id) : .hator
+    }
+
     static func displayName(
         _ device: SystemAudioDevice, among devices: [SystemAudioDevice]
     ) -> String {
         let route = HatorAudioRoute.forDevice(device)
-        switch route {
-        case .wiredUSB:
-            return "\(device.name) · Wired USB-C"
-        case .bluetooth, .usbDongle:
-            let wiredPresent = devices.contains {
-                HatorAudioRoute.forDevice($0) == .wiredUSB
-            }
-            return wiredPresent ? "\(device.name) · \(route.title)" : device.name
-        case .none:
-            return device.name
-        }
+        return route == .none ? device.name : "\(device.name) · \(route.shortTitle)"
     }
 
     static func visibleOutputs(
@@ -28,28 +26,21 @@ enum MenuAudioOutputGrouping {
         selectedID: AudioDeviceID?,
         hatorRadioMode: HatorRadioMode?
     ) -> [SystemAudioDevice] {
-        let wirelessDevices = devices.filter { HatorAudioRoute.forDevice($0).isWireless }
-        guard wirelessDevices.count > 1 else { return devices }
-
-        // A selected HATOR endpoint must always remain visibly selected.
-        // Otherwise prefer the transport reported by the headset, so clicking
-        // the single row selects an audio route that is actually usable.
-        let representative =
-            wirelessDevices.first { $0.id == selectedID }
-            ?? hatorRadioMode.flatMap { mode in
-                wirelessDevices.first { HatorAudioRoute.forDevice($0) == mode.audioRoute }
-            }
-            ?? wirelessDevices.first { HatorAudioRoute.forDevice($0) == .bluetooth }
-            ?? wirelessDevices[0]
-
-        var includedWireless = false
+        guard let representative = HatorAudioRoute.preferredDevice(
+            devices, selectedID: selectedID, radioMode: hatorRadioMode
+        ) else { return devices }
+        var includedHator = false
         return devices.compactMap { device in
-            guard HatorAudioRoute.forDevice(device).isWireless else { return device }
-            guard !includedWireless else { return nil }
-            includedWireless = true
+            guard HatorAudioRoute.forDevice(device) != .none else { return device }
+            guard !includedHator else { return nil }
+            includedHator = true
             return representative
         }
     }
+}
+
+private extension SystemAudioDevice {
+    var menuOutputRowID: MenuAudioOutputGrouping.RowID { MenuAudioOutputGrouping.rowID(self) }
 }
 
 struct MenuPopoverView: View {
@@ -61,7 +52,7 @@ struct MenuPopoverView: View {
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.openWindow) private var openWindow
     @Environment(\.colorScheme) private var colorScheme
-    @State private var expandedDeviceID: AudioDeviceID?
+    @State private var expandedDeviceID: MenuAudioOutputGrouping.RowID?
     @State private var showsInputDevices = false
     @State private var optionKeyMonitor: Any?
     @State private var menuWindow: NSWindow?
@@ -75,13 +66,14 @@ struct MenuPopoverView: View {
                 outputSection
 
                 if showsInputDevices {
-                    if expandedDeviceID != systemAudio.defaultDeviceID {
+                    if expandedDeviceID != systemAudio.devices.first(where: { $0.id == systemAudio.defaultDeviceID }).map(MenuAudioOutputGrouping.rowID) {
                         Divider().padding(.horizontal, 14)
                     }
                     inputSection
                 }
 
-                if let provider = activeProvider, provider.connectionState != .ready {
+                if let provider = activeProvider, provider.connectionState != .ready,
+                    !(provider.providerID == hator.providerID && hator.hasWiredConnection) {
                     Divider().padding(.horizontal, 14)
                     connectionSection(provider)
                 }
@@ -261,7 +253,7 @@ struct MenuPopoverView: View {
         let visibleOutputs = MenuAudioOutputGrouping.visibleOutputs(
             systemAudio.devices,
             selectedID: systemAudio.defaultDeviceID,
-            hatorRadioMode: hator.displayedRadioMode
+            hatorRadioMode: hator.confirmedRadioMode
         )
         return VStack(alignment: .leading, spacing: 4) {
             Text("Output")
@@ -277,7 +269,7 @@ struct MenuPopoverView: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
             } else {
-                ForEach(visibleOutputs) { device in
+                ForEach(visibleOutputs, id: \.menuOutputRowID) { device in
                     outputDevice(device)
                 }
             }
@@ -288,8 +280,8 @@ struct MenuPopoverView: View {
     private func outputDevice(_ device: SystemAudioDevice) -> some View {
         let provider = manager.provider(for: device)
         let showsControls =
-            systemAudio.defaultDeviceID == device.id && expandedDeviceID == device.id
-            && provider?.connectionState == .ready
+            systemAudio.defaultDeviceID == device.id && expandedDeviceID == MenuAudioOutputGrouping.rowID(device)
+            && (provider?.connectionState == .ready || provider?.providerID == hator.providerID)
 
         return VStack(alignment: .leading, spacing: 0) {
             outputRow(device)
@@ -308,8 +300,8 @@ struct MenuPopoverView: View {
     private func outputRow(_ device: SystemAudioDevice) -> some View {
         let selected = systemAudio.defaultDeviceID == device.id
         let provider = manager.provider(for: device)
-        let providerReady = provider?.connectionState == .ready
-        let expanded = expandedDeviceID == device.id
+        let providerReady = provider?.connectionState == .ready || provider?.providerID == hator.providerID
+        let expanded = expandedDeviceID == MenuAudioOutputGrouping.rowID(device)
 
         let displayName = MenuAudioOutputGrouping.displayName(
             device, among: systemAudio.devices
@@ -318,13 +310,13 @@ struct MenuPopoverView: View {
         return Button {
             if provider != nil && selected && providerReady {
                 withAnimation(.easeInOut(duration: 0.18)) {
-                    expandedDeviceID = expanded ? nil : device.id
+                    expandedDeviceID = expanded ? nil : MenuAudioOutputGrouping.rowID(device)
                 }
             } else {
                 systemAudio.select(device)
                 if providerReady {
                     withAnimation(.easeInOut(duration: 0.18)) {
-                        expandedDeviceID = device.id
+                        expandedDeviceID = MenuAudioOutputGrouping.rowID(device)
                     }
                 }
             }
@@ -488,35 +480,54 @@ struct MenuPopoverView: View {
     private var hatorControls: some View {
         VStack(alignment: .leading, spacing: 0) {
             menuSection("Connection") {
-                SelectionPopoverRow(
-                    "Wireless mode",
-                    value: hator.displayedRadioMode?.title ?? "Unavailable",
-                    icon: "antenna.radiowaves.left.and.right",
-                    options: HatorRadioMode.allCases,
-                    selected: hator.displayedRadioMode,
-                    optionTitle: { $0.title },
-                    optionEnabled: hator.isRadioModeAvailable,
-                    onSelect: hator.setRadioMode
-                )
-                .disabled(!hator.canChangeRadioMode)
-                if let error = hator.radioSwitchError {
-                    Text(error)
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 6)
-                }
-            }
-            if hator.capabilities.contains(.noiseControl) {
-                menuSection("Noise Control") {
-                    ForEach(hator.supportedNoiseModes) { mode in
-                        modeRow(mode.title, icon: mode.icon, selected: hator.noiseMode == mode) {
-                            hator.setNoiseMode(mode)
+                if hator.hasWiredConnection {
+                    HStack {
+                        Image(systemName: "cable.connector").frame(width: 22)
+                        Text("USB")
+                        Spacer()
+                        if let output = systemAudio.devices.first(where: { HatorAudioRoute.forDevice($0) == .wiredUSB }),
+                            let format = SystemAudioController.outputFormat(for: output) {
+                            Text(format).font(.caption).foregroundStyle(.secondary)
                         }
+                    }
+                    .font(.system(size: 14))
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 5)
+                } else {
+                    SelectionPopoverRow(
+                        "Wireless mode",
+                        value: hator.displayedRadioMode?.title ?? "Unavailable",
+                        icon: "antenna.radiowaves.left.and.right",
+                        options: HatorRadioMode.allCases,
+                        selected: hator.displayedRadioMode,
+                        optionTitle: { $0.title },
+                        optionEnabled: hator.isRadioModeAvailable,
+                        onSelect: hator.setRadioMode
+                    )
+                    .disabled(!hator.canChangeRadioMode)
+                    if let error = hator.radioSwitchError {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 6)
                     }
                 }
             }
-            if hator.capabilities.contains(.equalizer) {
+            if hator.connectionRoute != .none {
+                menuSection("Noise Control") {
+                    ForEach(hator.supportedNoiseModes.isEmpty ? [.off, .noiseCancellation, .ambient] : hator.supportedNoiseModes) { mode in
+                        modeRow(mode.title, icon: mode.icon, selected: hator.noiseMode == mode) {
+                            hator.setNoiseMode(mode)
+                        }
+                        .disabled(!hator.canEdit(.noise))
+                        .opacity(hator.canEdit(.noise) ? 1 : 0.45)
+                        .help(hator.unavailabilityHint(.noise) ?? "")
+                    }
+                    hatorAvailabilityNote(.noise)
+                }
+            }
+            if hator.connectionRoute != .none {
                 menuSection("Equalizer") {
                     SelectionPopoverRow(
                         "EQ Preset",
@@ -528,13 +539,19 @@ struct MenuPopoverView: View {
                         footer: "Edit the 10-band Custom EQ in HeadBridge Settings",
                         onSelect: { hator.setEqualizerPreset($0.id) }
                     )
+                    .disabled(!hator.canEdit(.equalizer))
+                    .opacity(hator.canEdit(.equalizer) ? 1 : 0.45)
+                    .help(hator.unavailabilityHint(.equalizer) ?? "")
+                    hatorAvailabilityNote(.equalizer)
                 }
             }
-            if hator.capabilities.contains(.spatialAudio), let spatial = hator.spatialEnabled {
+            if hator.connectionRoute != .none {
                 menuSection("Spatial Audio") {
-                    toggleRow("Spatial Audio", icon: "waveform", isOn: spatial, action: hator.setSpatialAudio)
-                        .disabled(!hator.canChangeSpatialAudio)
-                        .help("Automatically activates silent Bluetooth audio if needed")
+                    toggleRow("Spatial Audio", icon: "waveform", isOn: hator.spatialEnabled ?? false, action: hator.setSpatialAudio)
+                        .disabled(!hator.canEdit(.spatial))
+                        .opacity(hator.canEdit(.spatial) ? 1 : 0.45)
+                        .help(hator.unavailabilityHint(.spatial) ?? "Automatically activates silent Bluetooth audio if needed")
+                    hatorAvailabilityNote(.spatial)
                     if let error = hator.spatialControlError {
                         Text(error)
                             .font(.caption)
@@ -544,18 +561,35 @@ struct MenuPopoverView: View {
                     }
                 }
             }
-            if let rgb = hator.rgbEnabled {
+            if hator.connectionRoute != .none {
                 menuSection("Headset Lighting") {
-                    toggleRow("RGB lighting", icon: "lightbulb", isOn: rgb, action: hator.setRGB)
+                    toggleRow("RGB lighting", icon: "lightbulb", isOn: hator.rgbEnabled ?? false, action: hator.setRGB)
+                        .disabled(!hator.canEdit(.rgb))
+                        .opacity(hator.canEdit(.rgb) ? 1 : 0.45)
+                        .help(hator.unavailabilityHint(.rgb) ?? "")
+                    hatorAvailabilityNote(.rgb)
                 }
-            }
-            if let muted = hator.microphoneMuted {
                 menuSection("Microphone") {
-                    toggleRow("Mute microphone", icon: "mic.slash", isOn: muted, action: hator.setMicrophoneMuted)
+                    toggleRow("Mute microphone", icon: "mic.slash", isOn: hator.microphoneMuted ?? false, action: hator.setMicrophoneMuted)
+                        .disabled(!hator.canEdit(.microphone))
+                        .opacity(hator.canEdit(.microphone) ? 1 : 0.45)
+                        .help(hator.unavailabilityHint(.microphone) ?? "")
+                    hatorAvailabilityNote(.microphone)
                 }
             }
         }
         .background(expandedControlsSurface)
+    }
+
+    @ViewBuilder
+    private func hatorAvailabilityNote(_ feature: HatorControlFeature) -> some View {
+        if let hint = hator.unavailabilityHint(feature) {
+            Text(hint)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 4)
+        }
     }
 
     private var sonyControls: some View {

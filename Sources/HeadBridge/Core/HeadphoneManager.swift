@@ -71,7 +71,7 @@ final class HeadphoneManager: ObservableObject {
     func updateAudioConnectedDevices(_ devices: [SystemAudioDevice]) {
         lastAudioDevices = devices
         providers.forEach { $0.updateAudioConnectedDevices(devices) }
-        applyBluetoothPairedDevices(lastPairedDevices)
+        rebuildRecognizedDevices()
     }
 
     func installAudioDeviceDiscovery(systemAudio: SystemAudioController) {
@@ -132,8 +132,11 @@ final class HeadphoneManager: ObservableObject {
     func applyBluetoothPairedDevices(_ devices: [BluetoothPairedDevice]) {
         lastPairedDevices = devices
         providers.forEach { $0.updateBluetoothPairedDevices(devices) }
+        rebuildRecognizedDevices()
+    }
 
-        var recognized = devices.compactMap { device -> RecognizedHeadphoneDevice? in
+    private func rebuildRecognizedDevices() {
+        var recognized = lastPairedDevices.compactMap { device -> RecognizedHeadphoneDevice? in
             guard
                 let provider = providers.first(where: {
                     $0.recognizesBluetoothDevice(named: device.name)
