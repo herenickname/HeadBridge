@@ -297,8 +297,9 @@ final class HatorBLEClient: NSObject, CBCentralManagerDelegate, CBPeripheralDele
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 18) { [weak self] in
+            // A ready session can be busy with a read or write at this deadline.
             guard let self, self.generation == token,
-                self.phase != .ready, self.phase != .retrying, self.phase != .idle
+                !self.hasReadySession, self.phase != .retrying, self.phase != .idle
             else { return }
             self.retry()
         }
@@ -389,9 +390,10 @@ final class HatorBLEClient: NSObject, CBCentralManagerDelegate, CBPeripheralDele
         send(HatorRCSP.vendorGet(code, sequence: requestSequence))
         let token = generation
         let index = vendorIndex
+        let expected = requestSequence
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
             guard let self, self.generation == token,
-                self.phase == .vendorRead, self.vendorIndex == index
+                self.phase == .vendorRead, self.vendorIndex == index, self.requestSequence == expected
             else { return }
             self.vendorIndex += 1
             self.requestNextVendor()
@@ -567,7 +569,8 @@ final class HatorBLEClient: NSObject, CBCentralManagerDelegate, CBPeripheralDele
     }
 
     func peripheral(_ device: CBPeripheral, didDiscoverServices error: Error?) {
-        guard peripheral === device, phase == .discovering, error == nil,
+        guard peripheral === device, phase == .discovering else { return }
+        guard error == nil,
             let service = device.services?.first(where: { $0.uuid == serviceUUID })
         else {
             retry()
@@ -577,7 +580,8 @@ final class HatorBLEClient: NSObject, CBCentralManagerDelegate, CBPeripheralDele
     }
 
     func peripheral(_ device: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-        guard peripheral === device, phase == .discovering, error == nil,
+        guard peripheral === device, phase == .discovering else { return }
+        guard error == nil,
             let write = service.characteristics?.first(where: { $0.uuid == txUUID }),
             let read = service.characteristics?.first(where: { $0.uuid == rxUUID })
         else {

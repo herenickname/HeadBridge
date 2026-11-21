@@ -287,7 +287,7 @@ final class SystemAudioController: ObservableObject {
 
         var channelAddress = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyStreamConfiguration,
-            mScope: kAudioObjectPropertyScopeOutput,
+            mScope: scope,
             mElement: kAudioObjectPropertyElementMain
         )
         var bufferSize: UInt32 = 0
