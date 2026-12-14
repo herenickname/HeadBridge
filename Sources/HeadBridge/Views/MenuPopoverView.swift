@@ -505,6 +505,13 @@ struct MenuPopoverView: View {
                         onSelect: hator.setRadioMode
                     )
                     .disabled(!hator.canChangeRadioMode)
+                    if let ambiguity = hator.identityAmbiguityMessage {
+                        Text(ambiguity)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 6)
+                    }
                     if let error = hator.radioSwitchError {
                         Text(error)
                             .font(.caption)

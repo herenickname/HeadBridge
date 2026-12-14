@@ -35,6 +35,322 @@ enum HatorRadioMode: UInt8, CaseIterable, Identifiable {
     }
 }
 
+enum HatorRadioDispatchDecision: Equatable {
+    case proceed
+    case skipAlreadyActive
+    case cancelUnavailable
+    case cancelInvalidState
+}
+
+/// Pre-dispatch gate for queued FF/07 radio-mode switches.
+/// Receiver availability and live radio mode can both change while a request
+/// waits behind another BLE transaction; sending SET for the already-active
+/// mode can interrupt playback.
+enum HatorRadioDispatchPolicy {
+    static func availableModes(
+        with devices: [SystemAudioDevice],
+        hasWiredConnection: Bool
+    ) -> Set<HatorRadioMode> {
+        guard !hasWiredConnection else { return [] }
+        return Set(HatorRadioMode.allCases.filter { $0.isAvailable(with: devices) })
+    }
+
+    static func decision(
+        target: HatorRadioMode,
+        freshMode: HatorRadioMode?,
+        availableModes: Set<HatorRadioMode>
+    ) -> HatorRadioDispatchDecision {
+        guard availableModes.contains(target) else { return .cancelUnavailable }
+        guard let freshMode else { return .cancelInvalidState }
+        return freshMode == target ? .skipAlreadyActive : .proceed
+    }
+
+    static func decision(
+        target: HatorRadioMode,
+        freshMode: HatorRadioMode?,
+        devices: [SystemAudioDevice],
+        hasWiredConnection: Bool
+    ) -> HatorRadioDispatchDecision {
+        decision(
+            target: target,
+            freshMode: freshMode,
+            availableModes: availableModes(with: devices, hasWiredConnection: hasWiredConnection)
+        )
+    }
+}
+
+struct HatorBLECandidate: Identifiable, Equatable {
+    let id: UUID
+    let name: String
+    let rssi: Int
+
+    var shortIdentifier: String {
+        String(id.uuidString.prefix(8))
+    }
+}
+
+struct HatorBLEBinding: Codable, Equatable {
+    enum Source: String, Codable, Equatable {
+        case automatic
+        case explicit
+    }
+
+    let peripheralID: UUID
+    let source: Source
+}
+
+/// Target-scoped BLE peripheral bindings, replacing the legacy single global UUID cache.
+enum HatorDeviceBindingStore {
+    private static let storageKey = "HeadBridge.HatorPhoenix2.BLEBindings.v1"
+    private static let legacyGlobalKey = "HeadBridge.HatorPhoenix2.BLEUUID"
+
+    static func binding(for targetKey: String, defaults: UserDefaults = .standard) -> HatorBLEBinding? {
+        loadAll(defaults: defaults)[targetKey]
+    }
+
+    static func save(
+        _ binding: HatorBLEBinding,
+        for targetKey: String,
+        defaults: UserDefaults = .standard
+    ) {
+        var all = loadAll(defaults: defaults)
+        all[targetKey] = binding
+        saveAll(all, defaults: defaults)
+        defaults.removeObject(forKey: legacyGlobalKey)
+    }
+
+    static func remove(for targetKey: String, defaults: UserDefaults = .standard) {
+        var all = loadAll(defaults: defaults)
+        guard all.removeValue(forKey: targetKey) != nil else { return }
+        saveAll(all, defaults: defaults)
+    }
+
+    @discardableResult
+    static func evictAutomaticBinding(
+        matching peripheralID: UUID,
+        for targetKey: String,
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        var all = loadAll(defaults: defaults)
+        guard let existing = all[targetKey],
+            existing.source == .automatic,
+            existing.peripheralID == peripheralID
+        else { return false }
+        all.removeValue(forKey: targetKey)
+        saveAll(all, defaults: defaults)
+        return true
+    }
+
+    private static func loadAll(defaults: UserDefaults) -> [String: HatorBLEBinding] {
+        guard let data = defaults.data(forKey: storageKey),
+            let decoded = try? JSONDecoder().decode([String: HatorBLEBinding].self, from: data)
+        else { return [:] }
+        return decoded
+    }
+
+    private static func saveAll(_ bindings: [String: HatorBLEBinding], defaults: UserDefaults) {
+        guard let data = try? JSONEncoder().encode(bindings) else { return }
+        defaults.set(data, forKey: storageKey)
+    }
+}
+
+struct HatorBLEConnectionTarget: Equatable {
+    let targetKey: String
+    let preferredPeripheralID: UUID?
+    let preferredIsExplicit: Bool
+    let requireExplicitSelection: Bool
+}
+
+enum HatorIdentityResolution: Equatable {
+    case unavailable
+    case wired
+    case resolved(HatorBLEConnectionTarget)
+    case ambiguousEndpoint(String)
+}
+
+enum HatorDiscoveryDecision: Equatable {
+    case keepScanning
+    case connect(UUID)
+    case ambiguous([HatorBLECandidate])
+}
+
+/// Resolves which physical Phoenix 2 unit a BLE session is allowed to control.
+/// Whenever more than one Phoenix 2 headset is paired, attached, or advertising
+/// nearby, automatic attachment is blocked until the user explicitly binds a unit.
+enum HatorIdentityPolicy {
+    static func normalizedMAC(from value: String) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 17 else { return nil }
+        let candidate = String(trimmed.prefix(17))
+        let separators = [Character(":"), Character("-")]
+        guard let separator = separators.first(where: { candidate.contains($0) }) else { return nil }
+        let octets = candidate.split(separator: separator, omittingEmptySubsequences: false)
+        guard octets.count == 6,
+            octets.allSatisfy({ $0.count == 2 && $0.allSatisfy(\.isHexDigit) })
+        else { return nil }
+        if trimmed.count > 17 {
+            let next = trimmed[trimmed.index(trimmed.startIndex, offsetBy: 17)]
+            guard next == ":" || next == "-" else { return nil }
+        }
+        return octets.map { $0.lowercased() }.joined(separator: ":")
+    }
+
+    static func resolveTarget(
+        pairedDevices: [BluetoothPairedDevice],
+        audioDevices: [SystemAudioDevice],
+        activeAudioDevice: SystemAudioDevice?,
+        bindingLookup: (String) -> HatorBLEBinding?
+    ) -> HatorIdentityResolution {
+        let pairedHator = pairedDevices.filter {
+            BluetoothDeviceNameMatcher.normalized($0.name) == "hatorphoenix2"
+        }
+        let wired = audioDevices.filter { HatorAudioRoute.forDevice($0) == .wiredUSB }
+        if !wired.isEmpty { return .wired }
+
+        let btAudio = audioDevices.filter { HatorAudioRoute.forDevice($0) == .bluetooth }
+        let dongles = audioDevices.filter { HatorAudioRoute.forDevice($0) == .usbDongle }
+        guard !pairedHator.isEmpty, !btAudio.isEmpty || !dongles.isEmpty else {
+            return .unavailable
+        }
+
+        var pairedByMAC: [String: BluetoothPairedDevice] = [:]
+        for device in pairedHator {
+            let key = normalizedMAC(from: device.address) ?? device.id.lowercased()
+            pairedByMAC[key] = device
+        }
+
+        let activeRoute = activeAudioDevice.map(HatorAudioRoute.forDevice) ?? .none
+
+        // Single paired headset and at most one endpoint per wireless route.
+        if pairedByMAC.count == 1, btAudio.count <= 1, dongles.count <= 1,
+            let onlyMAC = pairedByMAC.keys.first
+        {
+            if let btDevice = btAudio.first,
+                let audioMAC = normalizedMAC(from: btDevice.uid),
+                audioMAC != onlyMAC
+            {
+                return .ambiguousEndpoint(
+                    "The active HATOR Bluetooth audio output does not match the paired headset."
+                )
+            }
+            if activeRoute == .bluetooth,
+                let active = activeAudioDevice,
+                let activeMAC = normalizedMAC(from: active.uid),
+                activeMAC != onlyMAC
+            {
+                return .ambiguousEndpoint(
+                    "The selected HATOR Bluetooth audio output does not match the paired headset."
+                )
+            }
+            let targetKey = "bt:\(onlyMAC)"
+            let binding = bindingLookup(targetKey)
+            return .resolved(
+                HatorBLEConnectionTarget(
+                    targetKey: targetKey,
+                    preferredPeripheralID: binding?.peripheralID,
+                    preferredIsExplicit: binding?.source == .explicit,
+                    requireExplicitSelection: false
+                ))
+        }
+
+        // Multiple Phoenix 2 units (paired or attached): never trust an automatic cache
+        // or first-name BLE match. Resolve the active physical endpoint and require
+        // an explicit user binding for that endpoint.
+        let targetKey: String
+        switch activeRoute {
+        case .bluetooth:
+            guard let active = activeAudioDevice else {
+                return .ambiguousEndpoint("Select the intended HATOR headset output first.")
+            }
+            if let activeMAC = normalizedMAC(from: active.uid) {
+                guard pairedByMAC[activeMAC] != nil else {
+                    return .ambiguousEndpoint(
+                        "The selected HATOR Bluetooth output does not match a paired headset."
+                    )
+                }
+                targetKey = "bt:\(activeMAC)"
+            } else {
+                let audioConnected = pairedHator.filter(\.isAudioConnected)
+                guard audioConnected.count == 1, let only = audioConnected.first else {
+                    return .ambiguousEndpoint(
+                        "Multiple HATOR Phoenix 2 headsets are paired. Select a specific headset to control."
+                    )
+                }
+                let mac = normalizedMAC(from: only.address) ?? only.id.lowercased()
+                targetKey = "bt:\(mac)"
+            }
+        case .usbDongle:
+            guard let active = activeAudioDevice,
+                let serial = HatorUSBDeviceInventory.serial(fromCoreAudioUID: active.uid)
+            else {
+                return .ambiguousEndpoint("Select the intended HATOR USB receiver first.")
+            }
+            targetKey = "dongle:\(serial.lowercased())"
+        case .wiredUSB:
+            return .wired
+        case .none:
+            if dongles.count == 1, btAudio.isEmpty,
+                let serial = HatorUSBDeviceInventory.serial(fromCoreAudioUID: dongles[0].uid)
+            {
+                targetKey = "dongle:\(serial.lowercased())"
+            } else if btAudio.count == 1, dongles.isEmpty,
+                let audioMAC = normalizedMAC(from: btAudio[0].uid),
+                pairedByMAC[audioMAC] != nil
+            {
+                targetKey = "bt:\(audioMAC)"
+            } else {
+                return .ambiguousEndpoint(
+                    "Multiple HATOR Phoenix 2 headsets are present. Select the intended headset audio output first."
+                )
+            }
+        }
+
+        let binding = bindingLookup(targetKey)
+        let explicitID = binding?.source == .explicit ? binding?.peripheralID : nil
+        return .resolved(
+            HatorBLEConnectionTarget(
+                targetKey: targetKey,
+                preferredPeripheralID: explicitID,
+                preferredIsExplicit: explicitID != nil,
+                requireExplicitSelection: true
+            ))
+    }
+
+    static func shouldAllowCachedDirectConnect(target: HatorBLEConnectionTarget) -> UUID? {
+        guard let preferred = target.preferredPeripheralID else { return nil }
+        if target.preferredIsExplicit { return preferred }
+        return target.requireExplicitSelection ? nil : preferred
+    }
+
+    static func sortedCandidates(_ candidates: [HatorBLECandidate]) -> [HatorBLECandidate] {
+        candidates.sorted {
+            if $0.rssi != $1.rssi { return $0.rssi > $1.rssi }
+            return $0.id.uuidString < $1.id.uuidString
+        }
+    }
+
+    static func discoveryDecision(
+        target: HatorBLEConnectionTarget,
+        candidates: [HatorBLECandidate],
+        settleWindowElapsed: Bool
+    ) -> HatorDiscoveryDecision {
+        let sorted = sortedCandidates(candidates)
+        if target.preferredIsExplicit, let preferred = target.preferredPeripheralID {
+            return sorted.contains(where: { $0.id == preferred }) ? .connect(preferred) : .keepScanning
+        }
+        if target.requireExplicitSelection {
+            return (!sorted.isEmpty && settleWindowElapsed) ? .ambiguous(sorted) : .keepScanning
+        }
+        if sorted.count >= 2 {
+            return .ambiguous(sorted)
+        }
+        if sorted.count == 1, settleWindowElapsed {
+            return .connect(sorted[0].id)
+        }
+        return .keepScanning
+    }
+}
+
 /// Audio output selection is independent of the authenticated BLE control link.
 enum HatorAudioRoute: Hashable {
     case bluetooth

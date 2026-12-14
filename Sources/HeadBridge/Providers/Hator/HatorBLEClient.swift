@@ -81,25 +81,59 @@ final class HatorBLEClient: NSObject, CBCentralManagerDelegate, CBPeripheralDele
     var onSnapshot: ((HatorDeviceSnapshot) -> Void)?
     var onVerifiedWrite: ((UInt8, UInt8, Bool, UInt8?) -> Void)?
     var onVerifiedSystemWrite: ((HatorSystemWrite, Bool) -> Void)?
+    var onRadioWriteCancelled: ((HatorRadioMode) -> Void)?
+    var onDiscoveredCandidates: (([HatorBLECandidate]) -> Void)?
+    var onAmbiguousDiscovery: (([HatorBLECandidate]) -> Void)?
+    var onStaleCacheEvicted: ((String, UUID) -> Void)?
     var connectedIdentifier: UUID? { hasReadySession ? peripheral?.identifier : nil }
     var spatialWritesAllowed = false
+    var availableRadioModes: Set<HatorRadioMode> = []
+    var writesAllowed = false {
+        didSet {
+            if !writesAllowed {
+                desiredWrites.removeAll()
+                writeOrder.removeAll()
+                queuedSystemWrites.removeAll()
+                if phase == .precheckWrite {
+                    activeWrite = nil
+                    phase = .ready
+                    requestSequence = nextSequence()
+                }
+            } else {
+                processWritesIfReady()
+            }
+        }
+    }
 
     func cancelQueuedVendor(_ code: UInt8) {
         desiredWrites.removeValue(forKey: code)
         writeOrder.removeAll(where: { $0 == code })
     }
 
+    @discardableResult
+    func cancelQueuedOrPrecheckVendor(_ code: UInt8) -> Bool {
+        let hadQueued = desiredWrites.removeValue(forKey: code) != nil
+        writeOrder.removeAll(where: { $0 == code })
+        if phase == .precheckWrite, activeWrite?.code == code {
+            activeWrite = nil
+            phase = .ready
+            requestSequence = nextSequence()
+            processWritesIfReady()
+            return true
+        }
+        return hadQueued
+    }
+
     private enum Phase: Equatable {
-        case idle, scanning, connecting, discovering
+        case idle, scanning, awaitingSelection, connecting, discovering
         case authDevice, authChallenge, authConfirmation
-        case targetInfo, systemInfo, vendorRead, ready, writing, verifyWrite, verifySystemWrite, retrying
+        case targetInfo, systemInfo, vendorRead, ready, precheckWrite, writing, verifyWrite, verifySystemWrite, retrying
     }
 
     private let logger = Logger(subsystem: "io.github.herenickname.HeadBridge", category: "HatorBLE")
     private let serviceUUID = CBUUID(string: "AE00")
     private let txUUID = CBUUID(string: "AE01")
     private let rxUUID = CBUUID(string: "AE02")
-    private let cachedUUIDKey = "HeadBridge.HatorPhoenix2.BLEUUID"
     private var central: CBCentralManager?
     private var peripheral: CBPeripheral?
     private var tx: CBCharacteristic?
@@ -121,20 +155,30 @@ final class HatorBLEClient: NSObject, CBCentralManagerDelegate, CBPeripheralDele
     private var retryCount = 0
     private var isStarted = false
     private var isShutdown = false
+    private var connectionTarget: HatorBLEConnectionTarget?
+    private var discoveredByID: [UUID: HatorBLECandidate] = [:]
+    private var discoveredPeripheralsByID: [UUID: CBPeripheral] = [:]
+    private var settleTimerArmed = false
+    private var ambiguousWindowArmed = false
     private var attemptedCached = false
+    private var attemptedCachedUUID: UUID?
     private var scanOnNextAttempt = false
     private var needsRefresh = false
     private var refreshScheduled = false
     private var hasReadySession = false
 
-    func start() {
+    func start(target: HatorBLEConnectionTarget) {
         logger.notice(
             "BLE start requested started=\(self.isStarted) shutdown=\(self.isShutdown) state=\(self.central?.state.rawValue ?? -1)"
         )
-        guard !isShutdown, !isStarted else { return }
+        guard !isShutdown else { return }
+        if isStarted, connectionTarget == target { return }
+        if isStarted { stop() }
+        connectionTarget = target
         isStarted = true
         guard loadAuth() else {
             isStarted = false
+            connectionTarget = nil
             onConnection?(.failed("JieLi authentication module missing"))
             return
         }
@@ -150,8 +194,16 @@ final class HatorBLEClient: NSObject, CBCentralManagerDelegate, CBPeripheralDele
         }
     }
 
+    func rescan(target: HatorBLEConnectionTarget) {
+        guard !isShutdown else { return }
+        stop()
+        scanOnNextAttempt = true
+        start(target: target)
+    }
+
     func stop() {
         isStarted = false
+        connectionTarget = nil
         generation &+= 1
         central?.stopScan()
         if let peripheral { central?.cancelPeripheralConnection(peripheral) }
@@ -166,6 +218,14 @@ final class HatorBLEClient: NSObject, CBCentralManagerDelegate, CBPeripheralDele
         activeWrite = nil
         activeSystemWrite = nil
         queuedSystemWrites.removeAll()
+        discoveredByID.removeAll()
+        discoveredPeripheralsByID.removeAll()
+        settleTimerArmed = false
+        ambiguousWindowArmed = false
+        attemptedCached = false
+        attemptedCachedUUID = nil
+        scanOnNextAttempt = false
+        writesAllowed = false
         phase = .idle
         hasReadySession = false
         needsRefresh = false
@@ -189,7 +249,7 @@ final class HatorBLEClient: NSObject, CBCentralManagerDelegate, CBPeripheralDele
 
     /// Only independently verified reversible vendor controls.
     func setSystem(_ command: HatorSystemWrite) {
-        guard isStarted, hasReadySession, command.packet(sequence: 0) != nil else { return }
+        guard isStarted, hasReadySession, writesAllowed, command.packet(sequence: 0) != nil else { return }
         // Coalesce repeated slider changes and rapid ANC mode clicks.
         queuedSystemWrites.removeAll(where: { $0.key == command.key })
         guard queuedSystemWrites.count < 3 else { return }
@@ -200,7 +260,7 @@ final class HatorBLEClient: NSObject, CBCentralManagerDelegate, CBPeripheralDele
     func setVendor(_ code: UInt8, value: UInt8) {
         // A transient UI refresh must not enqueue the same in-flight command again.
         if let activeWrite, activeWrite.code == code, activeWrite.value == value { return }
-        guard isStarted, [0x02, 0x05, 0x07, 0x08].contains(code),
+        guard isStarted, hasReadySession, writesAllowed, [0x02, 0x05, 0x07, 0x08].contains(code),
             code != 0x02 || spatialWritesAllowed
         else { return }
         guard
@@ -264,12 +324,13 @@ final class HatorBLEClient: NSObject, CBCentralManagerDelegate, CBPeripheralDele
 
     private func beginConnect() {
         logger.notice("BLE beginConnect state=\(self.central?.state.rawValue ?? -1)")
-        guard isStarted, !isShutdown, central?.state == .poweredOn else { return }
+        guard isStarted, !isShutdown, central?.state == .poweredOn, let target = connectionTarget else { return }
         generation &+= 1
         let token = generation
         parser.reset()
         nonce = []
         hasReadySession = false
+        writesAllowed = false
         needsRefresh = false
         refreshScheduled = false
         tx = nil
@@ -277,38 +338,99 @@ final class HatorBLEClient: NSObject, CBCentralManagerDelegate, CBPeripheralDele
         activeWrite = nil
         activeSystemWrite = nil
         queuedSystemWrites.removeAll()
+        discoveredByID.removeAll()
+        discoveredPeripheralsByID.removeAll()
+        settleTimerArmed = false
+        ambiguousWindowArmed = false
         peripheral = nil
         attemptedCached = false
+        attemptedCachedUUID = nil
 
-        let uuid = UserDefaults.standard.string(forKey: cachedUUIDKey).flatMap(UUID.init(uuidString:))
-        if !scanOnNextAttempt, let uuid,
-            let cached = central?.retrievePeripherals(withIdentifiers: [uuid]).first
+        if !scanOnNextAttempt,
+            let uuid = HatorIdentityPolicy.shouldAllowCachedDirectConnect(target: target)
         {
-            peripheral = cached
-            attemptedCached = true
-            phase = .connecting
-            onConnection?(.connecting)
-            central?.connect(cached, options: nil)
+            if let cached = central?.retrievePeripherals(withIdentifiers: [uuid]).first {
+                peripheral = cached
+                attemptedCached = true
+                attemptedCachedUUID = uuid
+                phase = .connecting
+                onConnection?(.connecting)
+                central?.connect(cached, options: nil)
+            } else {
+                if !target.preferredIsExplicit {
+                    evictStaleCache(uuid, targetKey: target.targetKey)
+                }
+                startDiscoveryScan(token: token)
+            }
         } else {
             scanOnNextAttempt = false
-            phase = .scanning
-            onConnection?(.scanning)
-            central?.scanForPeripherals(withServices: nil, options: nil)
+            startDiscoveryScan(token: token)
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 18) { [weak self] in
             // A ready session can be busy with a read or write at this deadline.
             guard let self, self.generation == token,
-                !self.hasReadySession, self.phase != .retrying, self.phase != .idle
+                !self.hasReadySession, self.phase != .retrying, self.phase != .idle,
+                self.phase != .awaitingSelection
             else { return }
+            if self.phase == .scanning, !self.discoveredByID.isEmpty,
+                self.connectionTarget?.requireExplicitSelection == true,
+                self.connectionTarget?.preferredIsExplicit == false
+            {
+                self.enterAwaitingSelection()
+                return
+            }
             self.retry()
         }
+    }
+
+    private func startDiscoveryScan(token: Int) {
+        phase = .scanning
+        onConnection?(.scanning)
+        central?.scanForPeripherals(withServices: nil, options: nil)
+        if connectionTarget?.requireExplicitSelection == true,
+            connectionTarget?.preferredIsExplicit == false
+        {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+                guard let self, self.generation == token, self.phase == .scanning,
+                    !self.discoveredByID.isEmpty
+                else { return }
+                self.enterAwaitingSelection()
+            }
+        }
+    }
+
+    private func enterAwaitingSelection() {
+        central?.stopScan()
+        phase = .awaitingSelection
+        let sorted = HatorIdentityPolicy.sortedCandidates(Array(discoveredByID.values))
+        onDiscoveredCandidates?(sorted)
+        onAmbiguousDiscovery?(sorted)
+    }
+
+    private func evictStaleCache(_ uuid: UUID, targetKey: String) {
+        if let target = connectionTarget, target.targetKey == targetKey, !target.preferredIsExplicit {
+            connectionTarget = HatorBLEConnectionTarget(
+                targetKey: target.targetKey,
+                preferredPeripheralID: nil,
+                preferredIsExplicit: false,
+                requireExplicitSelection: target.requireExplicitSelection
+            )
+        }
+        onStaleCacheEvicted?(targetKey, uuid)
     }
 
     private func retry() {
         logger.notice("BLE retry phase=\(String(describing: self.phase), privacy: .public) count=\(self.retryCount)")
         guard isStarted, !isShutdown, phase != .retrying else { return }
-        if attemptedCached { scanOnNextAttempt = true }
+        if attemptedCached {
+            if let uuid = attemptedCachedUUID, let target = connectionTarget, !target.preferredIsExplicit {
+                evictStaleCache(uuid, targetKey: target.targetKey)
+            }
+            scanOnNextAttempt = true
+        }
+        attemptedCached = false
+        attemptedCachedUUID = nil
         retryCount = min(retryCount + 1, 6)
         generation &+= 1
         let token = generation
@@ -327,6 +449,7 @@ final class HatorBLEClient: NSObject, CBCentralManagerDelegate, CBPeripheralDele
         desiredWrites.removeAll()
         writeOrder.removeAll()
         hasReadySession = false
+        writesAllowed = false
         needsRefresh = false
         refreshScheduled = false
         onSnapshot?(snapshot)
@@ -375,8 +498,8 @@ final class HatorBLEClient: NSObject, CBCentralManagerDelegate, CBPeripheralDele
             let firstReady = !hasReadySession
             hasReadySession = true
             retryCount = 0
-            if let id = peripheral?.identifier {
-                UserDefaults.standard.set(id.uuidString, forKey: cachedUUIDKey)
+            if snapshot.vendorBool(0x02) == nil {
+                cancelQueuedVendor(0x02)
             }
             onSnapshot?(snapshot)
             if firstReady { onConnection?(.ready) }
@@ -424,6 +547,7 @@ final class HatorBLEClient: NSObject, CBCentralManagerDelegate, CBPeripheralDele
             requestSystemInfo()
             return
         }
+        guard writesAllowed else { return }
         if !queuedSystemWrites.isEmpty {
             let command = queuedSystemWrites.removeFirst()
             guard let packet = command.packet(sequence: nextSequence()) else { return }
@@ -444,19 +568,48 @@ final class HatorBLEClient: NSObject, CBCentralManagerDelegate, CBPeripheralDele
         guard !writeOrder.isEmpty else { return }
         let code = writeOrder.removeFirst()
         guard let value = desiredWrites.removeValue(forKey: code) else { return }
-        if code == 0x02 && !spatialWritesAllowed {
+        if code == 0x02 && (!spatialWritesAllowed || snapshot.vendorBool(0x02) == nil) {
             processWritesIfReady()
             return
         }
+        if code == 0x07 {
+            guard let target = HatorRadioMode(rawValue: value) else {
+                processWritesIfReady()
+                return
+            }
+            guard availableRadioModes.contains(target) else {
+                onRadioWriteCancelled?(target)
+                processWritesIfReady()
+                return
+            }
+            activeWrite = (code, value)
+            phase = .precheckWrite
+            requestSequence = nextSequence()
+            send(HatorRCSP.vendorGet(0x07, sequence: requestSequence))
+            let token = generation
+            let expected = requestSequence
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                guard let self, self.generation == token,
+                    self.phase == .precheckWrite, self.requestSequence == expected
+                else { return }
+                self.completeWrite(confirmed: false, readback: nil)
+            }
+            return
+        }
         activeWrite = (code, value)
+        dispatchActiveVendorSet()
+    }
+
+    private func dispatchActiveVendorSet() {
+        guard let activeWrite else { return }
         phase = .writing
         requestSequence = nextSequence()
-        send(HatorRCSP.vendorSet(code, value: value, sequence: requestSequence))
+        send(HatorRCSP.vendorSet(activeWrite.code, value: activeWrite.value, sequence: requestSequence))
         let token = generation
         let expected = requestSequence
         // Spatial ON may take several seconds to calibrate on this firmware.
         // Do not mistake an immediate pre-calibration GET for the final state.
-        let verificationDelay = Self.verificationDelay(for: code)
+        let verificationDelay = Self.verificationDelay(for: activeWrite.code)
         DispatchQueue.main.asyncAfter(deadline: .now() + verificationDelay) { [weak self] in
             guard let self, self.generation == token,
                 self.phase == .writing, self.requestSequence == expected
@@ -541,9 +694,57 @@ final class HatorBLEClient: NSObject, CBCentralManagerDelegate, CBPeripheralDele
         _ central: CBCentralManager, didDiscover device: CBPeripheral,
         advertisementData: [String: Any], rssi: NSNumber
     ) {
-        guard isStarted, phase == .scanning else { return }
+        guard isStarted, phase == .scanning, let target = connectionTarget else { return }
         let name = device.name ?? advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? ""
         guard BluetoothDeviceNameMatcher.normalized(name) == "hatorphoenix2" else { return }
+
+        discoveredByID[device.identifier] = HatorBLECandidate(
+            id: device.identifier, name: name, rssi: rssi.intValue
+        )
+        discoveredPeripheralsByID[device.identifier] = device
+        let sorted = HatorIdentityPolicy.sortedCandidates(Array(discoveredByID.values))
+        onDiscoveredCandidates?(sorted)
+
+        switch HatorIdentityPolicy.discoveryDecision(
+            target: target, candidates: sorted, settleWindowElapsed: false
+        ) {
+        case .connect(let id):
+            guard let selected = discoveredPeripheralsByID[id] else { return }
+            connectDiscovered(selected, central: central)
+        case .ambiguous(let candidates):
+            onAmbiguousDiscovery?(candidates)
+            guard !ambiguousWindowArmed else { return }
+            ambiguousWindowArmed = true
+            let token = generation
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self, self.generation == token, self.phase == .scanning else { return }
+                self.enterAwaitingSelection()
+            }
+        case .keepScanning:
+            guard !settleTimerArmed else { return }
+            settleTimerArmed = true
+            let token = generation
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                guard let self, self.generation == token, self.phase == .scanning,
+                    let activeTarget = self.connectionTarget, let central = self.central
+                else { return }
+                let latest = HatorIdentityPolicy.sortedCandidates(Array(self.discoveredByID.values))
+                switch HatorIdentityPolicy.discoveryDecision(
+                    target: activeTarget, candidates: latest, settleWindowElapsed: true
+                ) {
+                case .connect(let id):
+                    guard let selected = self.discoveredPeripheralsByID[id] else { return }
+                    self.connectDiscovered(selected, central: central)
+                case .ambiguous:
+                    self.enterAwaitingSelection()
+                case .keepScanning:
+                    break
+                }
+            }
+        }
+    }
+
+    private func connectDiscovered(_ device: CBPeripheral, central: CBCentralManager) {
         central.stopScan()
         peripheral = device
         phase = .connecting
@@ -662,12 +863,41 @@ final class HatorBLEClient: NSObject, CBCentralManagerDelegate, CBPeripheralDele
                 snapshot.vendor[code] = value
                 vendorIndex += 1
                 requestNextVendor()
+            } else if phase == .precheckWrite, let activeWrite,
+                code == activeWrite.code, value != 0xFF
+            {
+                snapshot.vendor[code] = value
+                onSnapshot?(snapshot)
+                guard let target = HatorRadioMode(rawValue: activeWrite.value) else {
+                    completeWrite(confirmed: false, readback: value)
+                    return
+                }
+                switch HatorRadioDispatchPolicy.decision(
+                    target: target,
+                    freshMode: HatorRadioMode(rawValue: value),
+                    availableModes: availableRadioModes
+                ) {
+                case .proceed:
+                    dispatchActiveVendorSet()
+                case .skipAlreadyActive:
+                    completeWrite(confirmed: true, readback: value)
+                case .cancelUnavailable:
+                    self.activeWrite = nil
+                    phase = .ready
+                    onRadioWriteCancelled?(target)
+                    processWritesIfReady()
+                case .cancelInvalidState:
+                    completeWrite(confirmed: false, readback: value)
+                }
             } else if phase == .verifyWrite, let activeWrite,
                 code == activeWrite.code, value != 0xFF
             {
                 completeWrite(confirmed: value == activeWrite.value, readback: value)
             } else if phase == .ready, [0x02, 0x05, 0x07, 0x08].contains(code) {
                 snapshot.vendor[code] = value
+                if code == 0x02, snapshot.vendorBool(0x02) == nil {
+                    cancelQueuedVendor(0x02)
+                }
                 onSnapshot?(snapshot)
             }
             return

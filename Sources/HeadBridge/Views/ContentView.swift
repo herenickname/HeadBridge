@@ -310,6 +310,43 @@ private struct GenericProviderSettingsView: View {
                             if let error = hator.radioSwitchError {
                                 Text(error).font(.caption).foregroundStyle(.orange)
                             }
+                            if let ambiguity = hator.identityAmbiguityMessage {
+                                Text(ambiguity)
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                ForEach(hator.discoveredPeripherals) { candidate in
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(candidate.name)
+                                            Text("ID \(candidate.shortIdentifier) · \(candidate.rssi) dBm")
+                                                .font(.caption.monospaced())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Button("Select") {
+                                            hator.selectPeripheral(candidate.id)
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                    }
+                                }
+                                Button("Scan Again") {
+                                    hator.rescanPeripherals()
+                                }
+                                .controlSize(.small)
+                            } else if let shortID = hator.shortConnectedIdentifier {
+                                LabeledContent("Control link") {
+                                    HStack(spacing: 8) {
+                                        Text(shortID)
+                                            .font(.caption.monospaced())
+                                            .foregroundStyle(.secondary)
+                                        Button("Switch Headset…") {
+                                            hator.rescanPeripherals()
+                                        }
+                                        .controlSize(.small)
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -668,28 +705,22 @@ private struct GeneralSettingsView: View {
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
-                if updates.updatesAvailable {
-                    Toggle(
-                        "Automatically check for updates",
-                        isOn: Binding(
-                            get: { updates.automaticallyChecksForUpdates },
-                            set: { updates.setAutomaticallyChecksForUpdates($0) }
-                        ))
-                    Toggle(
-                        "Automatically download and install updates",
-                        isOn: Binding(
-                            get: { updates.automaticallyDownloadsUpdates },
-                            set: { updates.setAutomaticallyDownloadsUpdates($0) }
-                        )
+                Toggle(
+                    "Automatically check for updates",
+                    isOn: Binding(
+                        get: { updates.automaticallyChecksForUpdates },
+                        set: { updates.setAutomaticallyChecksForUpdates($0) }
+                    ))
+                Toggle(
+                    "Automatically download and install updates",
+                    isOn: Binding(
+                        get: { updates.automaticallyDownloadsUpdates },
+                        set: { updates.setAutomaticallyDownloadsUpdates($0) }
                     )
-                    .disabled(!updates.automaticallyChecksForUpdates)
-                    Button("Check for Updates…") {
-                        updates.checkForUpdates()
-                    }
-                } else {
-                    Text("Updates are disabled for local development builds.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                )
+                .disabled(!updates.automaticallyChecksForUpdates)
+                Button("Check for Updates…") {
+                    updates.checkForUpdates()
                 }
             }
 
