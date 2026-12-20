@@ -78,6 +78,7 @@ Use **HeadBridge Settings… → Check for Updates…** for in-app updates, or r
 | Bowers & Wilkins RPC | Px7 S3, firmware `3.17.4.17` | Validated |
 | Bowers & Wilkins RPC | Original Px8, RPC software `0(20.0.2.0)` | Validated on hardware; rename hidden, wear sensitivity effect not observed; bass/treble instead of five-band EQ, no True Immersion |
 | Bowers & Wilkins RPC | Px8 S2, firmware `7.18.11.4` | Contributor verified battery and charging, all three noise modes, wear sensor, quick-action button, and reconnect on HeadBridge 0.1.7. [Test report](https://github.com/herenickname/HeadBridge/issues/13#issuecomment-6579140037) |
+| Bowers & Wilkins RPC | Px7 S2e | Experimental ANC. [Contributor report on Linux](https://github.com/herenickname/HeadBridge/pull/12), macOS testing pending |
 | Recent PX/PI models exposing the same RPC service | Not yet tested | Experimental and capability-probed |
 | Sony MDR V1 | WH-1000XM3 | Validated on hardware |
 | Other Sony MDR V1 models | Not yet tested | Experimental common controls |
@@ -129,6 +130,11 @@ full checklist.
 - No continuous vendor scan while a matching Bluetooth audio output is absent.
 
 ### Bowers & Wilkins RPC
+
+For **Px7 S2e**, connect the headphones as a Bluetooth audio output, then open
+**HeadBridge Settings → Headphones → Px7 S2e**. Noise Control appears after
+HeadBridge reads a valid mode and matches the Bluetooth address. Disconnect
+other B&W headphones if the match is ambiguous. Px7 S2 support is unconfirmed.
 
 The provider targets a protocol family rather than one model. Device capabilities and command replies determine which controls are shown. Px7 S3 validation currently covers:
 

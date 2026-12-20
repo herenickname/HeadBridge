@@ -149,20 +149,23 @@ value range have been verified on hardware.
 The ANC mode commands (`03:01` get, `03:02` set) carry one integer, but its
 meaning differs between hardware generations:
 
-| Mode | Px7 S3 | Original Px8 |
+| Mode | Px7 S3 | Original Px8 / Px7 S2e |
 | --- | --- | --- |
 | Off | `0` | `1` |
 | Noise cancellation | `1` | `2` |
 | Pass-through | `2` | `3` |
 
-The original Px8 rejects `0` with device error `6` and acknowledges an out-of-range
-`4` without changing the mode. HeadBridge translates through `ANCWireProfile`.
-The Px8 column is used only when the device was discovered under the generic
-`LE_BWHP` name and the single connected Bowers & Wilkins Core Audio output is
-named `Px8`. For any other generically advertised model the values are
-unverified, so noise control stays hidden and no ANC value is written. Public
-sources list other mappings for older models (for example off/low/high/auto);
-add a profile only after confirming the values on that hardware.
+The original Px8 rejects 0 with device error 6 and acknowledges 4 without
+changing modes. HeadBridge requires exactly one matching B&W audio output
+for either one-based profile. The BLE name must be generic (`LE_BWHP`) or
+agree with the audio model. A model suffix such as “Pro” disqualifies a
+match. The original Px8 and Px7 S2e remain distinct models.
+
+For Px7 S2e, the address returned by `08:02` must also match the sole
+connected paired B&W device, and a valid integer ANC read is required
+before offering controls or restoring ANC. Unknown variants, including
+the non-e Px7 S2, have no verified one-based mapping. A change of profile
+discards queued ANC writes and requires a fresh read.
 
 ## Bass and treble
 
@@ -223,6 +226,14 @@ For Px8 S2 firmware `7.18.11.4`, a contributor tested HeadBridge 0.1.7 on
 macOS 27.2 (`26B123`) and confirmed battery and charging, all three noise modes,
 wear sensor, quick-action button, and reconnect. EQ and restore-on-connect are
 unverified in this report. [Test report](https://github.com/herenickname/HeadBridge/issues/13#issuecomment-6579140037)
+
+A [contributor](https://github.com/herenickname/HeadBridge/pull/12)
+reported the three one-based ANC modes, rejection of 0 with device error 6,
+and bass and treble on a Px7 S2e using a
+[Linux fork](https://github.com/caughtquick/HeadBridge/commit/441600d3970f17b887739684ebce25220d7b7ecb).
+The firmware and raw replies were not supplied. macOS discovery, address
+matching, switching, reconnect and restore still need a physical test.
+The packet fixtures in the test suite are synthetic.
 
 Other recent PX/PI names are accepted as discovery candidates. Their actual
 compatibility must be established by characteristic discovery, successful
