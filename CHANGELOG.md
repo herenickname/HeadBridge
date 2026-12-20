@@ -5,6 +5,33 @@ All notable user-visible changes will be documented here. HeadBridge follows
 
 ## Unreleased
 
+## 0.3.0 - 2026-12-20
+
+### Added
+
+- HATOR Phoenix 2 Wireless controls for Bluetooth and 2.4 GHz receiver
+  audio. Link each output to your headset once in HeadBridge Settings.
+  The controls include ANC, EQ, RGB, microphone mute and Bluetooth Spatial
+  Audio. Wired USB-C provides audio and format information only.
+- Experimental Bowers & Wilkins Px7 S2e noise control. HeadBridge checks
+  the paired address, a single matching audio output and a valid device
+  reply before enabling changes. The contributor tested the protocol on
+  Linux. macOS hardware confirmation is pending.
+
+### Fixed
+
+- Bowers & Wilkins paired-device reads now follow only requests made by
+  HeadBridge. Replies to another app no longer trigger extra requests.
+- Unknown or ambiguous headphone variants cannot inherit the original
+  Px8 noise-mode values from a partial name match.
+
+### Compatibility
+
+- A [Px8 S2 owner](https://github.com/herenickname/HeadBridge/issues/13#issuecomment-6579140037)
+  confirmed battery and charging, all three noise modes, wear sensor,
+  quick-action button and reconnect on HeadBridge 0.1.7 with firmware
+  `7.18.11.4`. EQ and restore-on-connect remain unconfirmed.
+
 ## 0.2.0 - 2026-11-02
 
 ### Added
