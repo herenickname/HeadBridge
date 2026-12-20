@@ -85,6 +85,8 @@ Use **HeadBridge Settings… → Check for Updates…** for in-app updates, or r
 | Sony MDR V2 / Link2 | Service generation is detected | Not supported yet |
 | HATOR Phoenix 2 Wireless (JieLi RCSP over BLE) | Firmware `V0.0.116`, validated on contributor hardware | ANC/Transparency, 9 EQ presets, 10-band Custom EQ, battery, RGB, microphone mute and Bluetooth-only Spatial Audio |
 
+- Original Px8: optional ten-band Mac equalizer, off by default, for audio played to the headphones (macOS 14.2 or newer).
+
 Firmware updates can change behavior. Please include the exact model, firmware, macOS version, and working/broken controls in a [device-support report](.github/ISSUE_TEMPLATE/device_support.yml).
 
 ## Add support for your headphones
