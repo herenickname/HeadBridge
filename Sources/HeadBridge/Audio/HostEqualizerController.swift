@@ -93,7 +93,9 @@ final class HostEqualizerController: ObservableObject {
         let enabled = settings.hostEQEnabled
         guard stopTask == nil else { return }
         let device = systemAudio.devices.first { $0.id == systemAudio.defaultDeviceID }
-        guard enabled, !isAsleep, let device, BowersWilkinsProvider.isOriginalPx8Name(device.name) else {
+        guard enabled, !isAsleep, let device, device.isBluetooth,
+            BowersWilkinsProvider.isOriginalPx8Name(device.name)
+        else {
             stopSession()
             if !enabled { failure = nil }
             guard stopTask == nil else { return }
@@ -251,6 +253,40 @@ final class HostEqualizerController: ObservableObject {
     }
 }
 
+/// Each successful allocation registers its inverse. A failed operation
+/// retains its handle and prevents destruction of resources beneath it.
+final class EQTeardown {
+    private var operations: [() -> OSStatus] = []
+
+    func register(_ operation: @escaping () -> OSStatus) {
+        operations.append(operation)
+    }
+
+    @discardableResult
+    func attempt() -> OSStatus {
+        while let operation = operations.last {
+            let status = operation()
+            guard status == noErr else { return status }
+            operations.removeLast()
+        }
+        return noErr
+    }
+
+    func finish(retries: Int = 3) {
+        let status = attempt()
+        guard status != noErr else { return }
+        guard retries > 0 else {
+            Logger(subsystem: "io.github.herenickname.HeadBridge", category: "HostEQ")
+                .error("Core Audio teardown failed after retries: \(status)")
+            return
+        }
+        // Keep only the resource handles alive during retry, never the controller.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [self] in
+            finish(retries: retries - 1)
+        }
+    }
+}
+
 internal final class EQSession {
     static let aggregateUID = "com.headbridge.HeadBridge.eq-aggregate"
     enum Failure: LocalizedError {
@@ -263,16 +299,11 @@ internal final class EQSession {
 
     let sampleRate: Double
     let usesCoreAudio: Bool
-    private let processor: HostEqualizerProcessor?
-    private let invalidBuffers = OSAllocatedUnfairLock<Bool>(initialState: false)
-    private var callbackFaulted = false
-    private var tapID = AudioObjectID(kAudioObjectUnknown)
+    private let renderContext: EQRenderContext?
+    private var teardown: EQTeardown? = EQTeardown()
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var ioProcID: AudioDeviceIOProcID?
-    private var started = false
-    private var onStop: (() -> Void)?
-
-    var hasInvalidBuffers: Bool { invalidBuffers.withLock { $0 } }
+    var hasInvalidBuffers: Bool { renderContext?.hasInvalidBuffers ?? false }
 
     deinit {
         stop()
@@ -280,15 +311,19 @@ internal final class EQSession {
 
     init(sampleRate: Double, onStop: @escaping () -> Void) {
         self.sampleRate = sampleRate
-        self.onStop = onStop
-        processor = nil
+        renderContext = nil
         usesCoreAudio = false
+        teardown?.register {
+            onStop()
+            return noErr
+        }
     }
 
     init(
         device: SystemAudioDevice, processor: HostEqualizerProcessor, isCurrent: @MainActor () -> Bool
     ) async throws {
-        self.processor = processor
+        let context = EQRenderContext(processor: processor)
+        renderContext = context
         usesCoreAudio = true
         guard #available(macOS 14.2, *) else {
             throw Failure.message("The equalizer requires macOS 14.2 or later")
@@ -327,13 +362,15 @@ internal final class EQSession {
             description.muteBehavior = .mutedWhenTapped
             description.name = "HeadBridge EQ"
             guard !Task.isCancelled, await isCurrent() else { throw CancellationError() }
+            var tapID = AudioObjectID(kAudioObjectUnknown)
             let tapStatus = AudioHardwareCreateProcessTap(description, &tapID)
-            guard !Task.isCancelled, await isCurrent() else { throw CancellationError() }
             guard tapStatus == noErr else {
                 throw Failure.message(
                     "Audio tap failed (status \(tapStatus)). If macOS did not allow system audio recording, allow HeadBridge under System Settings > Privacy & Security > Screen & System Audio Recording, then retry."
                 )
             }
+            teardown?.register { [tapID] in AudioHardwareDestroyProcessTap(tapID) }
+            guard !Task.isCancelled, await isCurrent() else { throw CancellationError() }
             var format = AudioStreamBasicDescription()
             address.mSelector = kAudioTapPropertyFormat
             size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
@@ -367,23 +404,20 @@ internal final class EQSession {
                 kAudioAggregateDeviceTapAutoStartKey: 1,
             ]
             let aggregateStatus = AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &aggregateID)
-            guard !Task.isCancelled, await isCurrent() else { throw CancellationError() }
             guard aggregateStatus == noErr else {
                 throw Failure.message("Could not create the equalizer aggregate (Core Audio \(aggregateStatus))")
             }
-            let callback: AudioDeviceIOProc = { _, _, input, _, output, _, context in
-                guard let context else { return noErr }
-                let session = Unmanaged<EQSession>.fromOpaque(context).takeUnretainedValue()
-                session.process(input, output)
-                return noErr
-            }
-            let ioStatus = AudioDeviceCreateIOProcID(
-                aggregateID, callback, Unmanaged.passUnretained(self).toOpaque(), &ioProcID
-            )
+            teardown?.register { [aggregateID] in AudioHardwareDestroyAggregateDevice(aggregateID) }
             guard !Task.isCancelled, await isCurrent() else { throw CancellationError() }
-            guard ioStatus == noErr else {
+
+            // Core Audio retains its block until unregister succeeds. Even when
+            // teardown fails, the callback owns a live, independent DSP context.
+            let ioStatus = AudioDeviceCreateIOProcIDWithBlock(&ioProcID, aggregateID, nil, context.makeIOBlock())
+            guard ioStatus == noErr, let ioProcID else {
                 throw Failure.message("Could not create the equalizer IOProc (Core Audio \(ioStatus))")
             }
+            teardown?.register { [aggregateID] in AudioDeviceDestroyIOProcID(aggregateID, ioProcID) }
+            guard !Task.isCancelled, await isCurrent() else { throw CancellationError() }
         } catch {
             stop()
             throw error
@@ -392,24 +426,34 @@ internal final class EQSession {
 
     func start() throws {
         guard usesCoreAudio else { return }
+        guard let teardown, let ioProcID else { throw Failure.message("Equalizer session has stopped") }
         let status = AudioDeviceStart(aggregateID, ioProcID)
         guard status == noErr else {
             throw Failure.message("Could not start the equalizer (Core Audio \(status))")
         }
-        started = true
+        teardown.register { [aggregateID] in AudioDeviceStop(aggregateID, ioProcID) }
     }
 
     func stop() {
-        if started, let ioProcID { AudioDeviceStop(aggregateID, ioProcID) }
-        started = false
-        if let ioProcID { AudioDeviceDestroyIOProcID(aggregateID, ioProcID) }
-        ioProcID = nil
-        if aggregateID != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(aggregateID) }
-        aggregateID = AudioObjectID(kAudioObjectUnknown)
-        if #available(macOS 14.2, *), tapID != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tapID) }
-        tapID = AudioObjectID(kAudioObjectUnknown)
-        onStop?()
-        onStop = nil
+        let pending = teardown
+        teardown = nil
+        pending?.finish()
+    }
+}
+
+final class EQRenderContext {
+    private let processor: HostEqualizerProcessor
+    private let invalidBuffers = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private var callbackFaulted = false
+
+    init(processor: HostEqualizerProcessor) {
+        self.processor = processor
+    }
+
+    var hasInvalidBuffers: Bool { invalidBuffers.withLock { $0 } }
+
+    func makeIOBlock() -> AudioDeviceIOBlock {
+        { [self] _, input, _, output, _ in process(input, output) }
     }
 
     private func process(_ input: UnsafePointer<AudioBufferList>, _ output: UnsafeMutablePointer<AudioBufferList>) {
@@ -426,7 +470,7 @@ internal final class EQSession {
             source[0].mNumberChannels == 2, destination[0].mNumberChannels == 2,
             source[0].mDataByteSize == destination[0].mDataByteSize,
             source[0].mDataByteSize % 8 == 0,
-            let inputData = source[0].mData, let outputData = destination[0].mData, let processor
+            let inputData = source[0].mData, let outputData = destination[0].mData
         else {
             callbackFaulted = true
             for buffer in destination {

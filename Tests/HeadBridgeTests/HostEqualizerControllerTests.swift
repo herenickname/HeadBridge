@@ -6,6 +6,66 @@ import XCTest
 
 @MainActor
 final class HostEqualizerControllerTests: XCTestCase {
+    func testTeardownRetriesOnlyFromTheFailedStep() {
+        for failure in ["stop", "unregister", "aggregate", "tap"] {
+            let cleanup = EQTeardown()
+            var calls: [String] = []
+            let order = ["stop", "unregister", "aggregate", "tap"]
+            for step in order.reversed() {
+                cleanup.register {
+                    let fail = step == failure && !calls.contains(step)
+                    calls.append(step)
+                    return fail ? -1 : noErr
+                }
+            }
+            XCTAssertEqual(cleanup.attempt(), -1)
+            let before = Array(order.prefix { $0 != failure })
+            XCTAssertEqual(calls, before + [failure])
+            XCTAssertEqual(cleanup.attempt(), noErr)
+            XCTAssertEqual(cleanup.attempt(), noErr)
+            XCTAssertEqual(calls, before + [failure] + order.dropFirst(before.count))
+        }
+    }
+
+    func testCallbackStaysAliveUntilUnregisterSucceeds() async {
+        let cleanup = EQTeardown()
+        var context: EQRenderContext? = EQRenderContext(processor: HostEqualizerProcessor())
+        let isAlive = { [weak context] in context != nil }
+        var registeredBlock = context?.makeIOBlock()
+        var attempts = 0
+        var aggregateDestroyed = false
+        cleanup.register {
+            XCTAssertFalse(isAlive())
+            aggregateDestroyed = true
+            return noErr
+        }
+        cleanup.register {
+            attempts += 1
+            if attempts == 1 { return -1 }
+            registeredBlock = nil
+            return noErr
+        }
+        context = nil
+        cleanup.finish()
+        XCTAssertNotNil(registeredBlock)
+        XCTAssertTrue(isAlive())
+        XCTAssertFalse(aggregateDestroyed)
+        await until { aggregateDestroyed }
+        XCTAssertEqual(attempts, 2)
+        XCTAssertFalse(isAlive())
+    }
+
+    func testUSBDeviceNamedPx8CannotStartAnAudioTap() async {
+        let fixture = Fixture()
+        defer { fixture.shutdown() }
+        let usb = SystemAudioDevice(id: 104, uid: "usb-px8", name: "Px8", transportType: kAudioDeviceTransportTypeUSB)
+        fixture.devices.send([usb])
+        fixture.output.send(usb.id)
+        fixture.settings.setHostEQEnabled(true)
+        await until { fixture.equalizer.state == .waiting }
+        XCTAssertTrue(fixture.startedUIDs.isEmpty)
+    }
+
     func testNonPx8DefaultOutputDoesNotStartSession() async {
         for name in ["Speakers", "Px8 S2", "Bowers & Wilkins Px7 S3", "LE_BWHP"] {
             let fixture = Fixture()
