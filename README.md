@@ -4,7 +4,7 @@
   <img src="assets/branding/headbridge-icon.png" width="128" alt="HeadBridge app icon">
 </p>
 
-HeadBridge brings AirPods-style system controls to third-party Bluetooth headphones on macOS. It is a native menu-bar app with independently implemented providers for recent Bowers & Wilkins RPC devices, Sony MDR V1 headphones, and OPPO Enco earbuds.
+HeadBridge brings AirPods-style system controls to third-party Bluetooth headphones on macOS. It is a native menu-bar app with independently implemented providers for recent Bowers & Wilkins RPC devices, Sony MDR V1 headphones, OPPO Enco earbuds, and HATOR Phoenix 2 Wireless.
 
 [![CI](https://github.com/herenickname/HeadBridge/actions/workflows/ci.yml/badge.svg)](https://github.com/herenickname/HeadBridge/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/herenickname/HeadBridge?display_name=tag)](https://github.com/herenickname/HeadBridge/releases/latest)
@@ -83,6 +83,7 @@ Use **HeadBridge Settings… → Check for Updates…** for in-app updates, or r
 | Other Sony MDR V1 models | Not yet tested | Experimental common controls |
 | OPPO Enco RFCOMM | Enco Air5s, firmware `163.163.102` | Battery, noise control, spatial audio, game mode, and EQ validated on contributor hardware |
 | Sony MDR V2 / Link2 | Service generation is detected | Not supported yet |
+| HATOR Phoenix 2 Wireless (JieLi RCSP over BLE) | Firmware `V0.0.116`, validated on contributor hardware | ANC/Transparency, 9 EQ presets, 10-band Custom EQ, battery, RGB, microphone mute and Bluetooth-only Spatial Audio |
 
 Firmware updates can change behavior. Please include the exact model, firmware, macOS version, and working/broken controls in a [device-support report](.github/ISSUE_TEMPLATE/device_support.yml).
 
@@ -190,6 +191,30 @@ The OPPO stack uses the buds' Bluetooth Classic RFCOMM control service with boun
 - restore-on-connect profiles, disconnect/reconnect, and stale-state cleanup.
 
 Only the Air5s write table is verified; other OPPO Enco models are recognized and show battery but hide noise control until their bits are confirmed on hardware. See the [OPPO Enco RFCOMM wire notes](docs/OppoRFCOMM.md).
+
+### HATOR Phoenix 2 Wireless
+
+Pair the headset with macOS and choose its audio output. In **HeadBridge
+Settings → Headphones → HATOR PHOENIX 2**, select the nearby headset to
+link its Bluetooth LE controls. If you see several candidates, switch off
+the other headsets and scan again. The app remembers your choice on this Mac.
+Use **Switch Headset…** to replace a saved link.
+
+If you also use the 2.4 GHz receiver, select its output in macOS and link it
+to the same headset once. The menu groups the linked routes. Wireless mode
+changes follow the headset when it was the selected output and preserve a
+separate output such as the Mac speakers. A receiver must be present and
+linked before HeadBridge can switch to it.
+
+- Bluetooth and dongle audio support battery, noise control, nine EQ presets,
+  ten custom EQ bands, RGB and microphone mute. Controls use BLE readback.
+- Spatial Audio requires the Bluetooth output. When playback is idle, HeadBridge
+  briefly plays silence through that output while it verifies the change.
+- Wired USB-C offers audio and format information only. No HID writes are sent.
+
+A contributor tested the controls on firmware `V0.0.116`. The subsequent
+binding and queue changes have automated coverage and await hardware retesting.
+See the [hardware notes](docs/HatorPhoenix2.md) for details.
 
 ## Known limitations
 
