@@ -10,7 +10,9 @@ app and never records, stores, or sends it.
 ## Data stored on this Mac
 
 HeadBridge stores preferences and optional restore-on-connect profiles in the
-app's macOS preferences domain. It stores battery history for up to 90 days in:
+app's macOS preferences domain. For a linked HATOR headset, this includes
+the selected Core Bluetooth identifier and the Bluetooth audio address or
+USB receiver serial. HeadBridge stores battery history for up to 90 days in
 
 ```text
 ~/Library/Application Support/HeadBridge/BatteryHistory.plist

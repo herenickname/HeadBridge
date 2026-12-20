@@ -4,6 +4,73 @@ import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Native segments support both per-option availability and a genuinely
+/// unselected state when the headset has not reported its current value.
+private struct HatorModePicker<Mode: Equatable>: NSViewRepresentable {
+    let label: String
+    let options: [Mode]
+    let selected: Mode?
+    let canChange: Bool
+    let title: (Mode) -> String
+    var optionEnabled: (Mode) -> Bool = { _ in true }
+    var optionTooltip: (Mode) -> String? = { _ in nil }
+    let onSelect: (Mode) -> Void
+
+    func makeNSView(context: Context) -> NSSegmentedControl {
+        let control = NSSegmentedControl(
+            labels: options.map(title),
+            trackingMode: .selectOne,
+            target: context.coordinator,
+            action: #selector(Coordinator.didSelect(_:))
+        )
+        control.segmentStyle = .rounded
+        control.segmentDistribution = .fillEqually
+        control.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        return control
+    }
+
+    func updateNSView(_ control: NSSegmentedControl, context: Context) {
+        context.coordinator.options = options
+        context.coordinator.onSelect = onSelect
+        control.setAccessibilityLabel(label)
+        control.segmentCount = options.count
+        control.isEnabled = canChange
+        for (index, mode) in options.enumerated() {
+            control.setLabel(title(mode), forSegment: index)
+            control.setEnabled(canChange && optionEnabled(mode), forSegment: index)
+            control.setToolTip(optionTooltip(mode), forSegment: index)
+            control.setSelected(false, forSegment: index)
+        }
+        if let selected, let index = options.firstIndex(of: selected) {
+            control.selectedSegment = index
+        } else {
+            control.selectedSegment = -1
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(options: options, onSelect: onSelect)
+    }
+
+    final class Coordinator: NSObject {
+        var options: [Mode]
+        var onSelect: (Mode) -> Void
+
+        init(options: [Mode], onSelect: @escaping (Mode) -> Void) {
+            self.options = options
+            self.onSelect = onSelect
+        }
+
+        @objc func didSelect(_ sender: NSSegmentedControl) {
+            let index = sender.selectedSegment
+            guard sender.isEnabled, options.indices.contains(index),
+                sender.isEnabled(forSegment: index)
+            else { return }
+            onSelect(options[index])
+        }
+    }
+}
+
 struct ContentView: View {
     @EnvironmentObject private var manager: HeadphoneManager
     @EnvironmentObject private var controller: BowersWilkinsProvider
@@ -64,6 +131,7 @@ struct ContentView: View {
                 OppoDeviceSettingsView(deviceName: device.name)
             } else {
                 GenericProviderSettingsView(provider: provider, deviceName: device.name)
+                    .id(device.id)
             }
         } else {
             ContentUnavailableView("Headphones unavailable", systemImage: "headphones")
@@ -95,7 +163,11 @@ struct HeadphoneProviderSidebarSnapshot: Equatable {
             activeID == pairedID
             || activeID == "mac:\(pairedID)"
             || BluetoothDeviceNameMatcher.matches(provider.connectedName, device.name)
-        state = representsActiveDevice ? provider.connectionState : .idle
+        if representsActiveDevice, let hator = provider as? HatorProvider, hator.hasWiredConnection {
+            state = .ready
+        } else {
+            state = representsActiveDevice ? provider.connectionState : .idle
+        }
         battery = state == .ready ? provider.batteryPercent : nil
     }
 }
@@ -151,21 +223,54 @@ private struct HeadphoneDeviceSidebarRow: View {
     }
 }
 
-private struct GenericProviderSettingsView: View {
+/// Existential providers are not directly observable by SwiftUI. Forward the
+/// concrete provider's changes so generic controls display confirmed readback.
+@MainActor
+private final class GenericProviderSettingsObserver: ObservableObject {
     let provider: any HeadphoneProvider
+    private var subscription: AnyCancellable?
+
+    init(provider: any HeadphoneProvider) {
+        self.provider = provider
+        subscription = provider.objectWillChange
+            .receive(on: RunLoop.main)
+            .sink { [weak self] in self?.objectWillChange.send() }
+    }
+}
+
+private struct GenericProviderSettingsView: View {
+    @EnvironmentObject private var systemAudio: SystemAudioController
+    @EnvironmentObject private var settings: AppSettings
+    @StateObject private var observer: GenericProviderSettingsObserver
     let deviceName: String
+
+    init(provider: any HeadphoneProvider, deviceName: String) {
+        _observer = StateObject(wrappedValue: GenericProviderSettingsObserver(provider: provider))
+        self.deviceName = deviceName
+    }
+
+    private var provider: any HeadphoneProvider { observer.provider }
+
+    private var wiredHator: Bool { (provider as? HatorProvider)?.hasWiredConnection == true }
 
     var body: some View {
         VStack(spacing: 0) {
             DeviceDetailHeader(
                 name: provider.connectionState == .ready ? provider.connectedName : deviceName,
                 vendor: provider.vendorName,
-                state: provider.connectionState,
+                state: wiredHator ? .ready : provider.connectionState,
                 battery: provider.batteryPercent,
                 isCharging: provider.isCharging,
                 codec: provider.codecName
             ) {
-                if provider.connectionState.isConnecting {
+                if wiredHator {
+                    Button {
+                        systemAudio.refresh()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .help("Refresh USB audio information")
+                } else if provider.connectionState.isConnecting {
                     ProgressView().controlSize(.small)
                 } else if provider.connectionState == .ready {
                     Button {
@@ -182,6 +287,70 @@ private struct GenericProviderSettingsView: View {
             Divider()
             Form {
                 Section("Connection") {
+                    if let hator = provider as? HatorProvider {
+                        if hator.hasWiredConnection {
+                            LabeledContent("Connection mode", value: "USB")
+                        } else {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Wireless mode")
+                                HatorModePicker(
+                                    label: "Wireless mode",
+                                    options: HatorRadioMode.allCases,
+                                    selected: hator.displayedRadioMode,
+                                    canChange: hator.canChangeRadioMode,
+                                    title: { $0.title },
+                                    optionEnabled: hator.isRadioModeAvailable,
+                                    optionTooltip: { mode in
+                                        hator.isRadioModeAvailable(mode) ? nil
+                                            : "Connect and select the USB receiver, then link it to this headset."
+                                    },
+                                    onSelect: hator.setRadioMode
+                                )
+                                .frame(maxWidth: .infinity)
+                            }
+                            if let error = hator.radioSwitchError {
+                                Text(error).font(.caption).foregroundStyle(.orange)
+                            }
+                            if let ambiguity = hator.identityAmbiguityMessage {
+                                Text(ambiguity)
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                ForEach(hator.discoveredPeripherals) { candidate in
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(candidate.name)
+                                            Text("ID \(candidate.shortIdentifier) · \(candidate.rssi) dBm")
+                                                .font(.caption.monospaced())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Button("Select") {
+                                            hator.selectPeripheral(candidate.id)
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                    }
+                                }
+                                if hator.controlTargetLabel != nil {
+                                    Button("Scan Again") { hator.rescanPeripherals() }
+                                        .controlSize(.small)
+                                }
+                            } else if hator.hasExplicitBinding {
+                                LabeledContent(hator.controlTargetLabel ?? "Control link") {
+                                    HStack(spacing: 8) {
+                                        Text(hator.shortConnectedIdentifier ?? "Waiting…")
+                                            .font(.caption.monospaced())
+                                            .foregroundStyle(.secondary)
+                                        Button("Switch Headset…") {
+                                            hator.rescanPeripherals()
+                                        }
+                                        .controlSize(.small)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     Toggle(
                         "Restore settings on connect",
                         isOn: Binding(
@@ -193,7 +362,54 @@ private struct GenericProviderSettingsView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                if provider.capabilities.contains(.noiseControl) {
+                if let hator = provider as? HatorProvider {
+                    Section("Spatial Audio") {
+                        hatorSetting(hator, feature: .spatial) {
+                            Toggle("Spatial Audio", isOn: Binding(
+                                get: { hator.spatialEnabled ?? false },
+                                set: hator.setSpatialAudio
+                            ))
+                        }
+                        if let error = hator.spatialControlError {
+                            Text(error).font(.caption).foregroundStyle(.orange)
+                        }
+                    }
+                    Section("Headset Controls") {
+                        hatorSetting(hator, feature: .rgb) {
+                            Toggle("RGB lighting", isOn: Binding(
+                                get: { hator.rgbEnabled ?? false },
+                                set: hator.setRGB
+                            ))
+                        }
+                        hatorSetting(hator, feature: .microphone) {
+                            Toggle("Mute microphone", isOn: Binding(
+                                get: { hator.microphoneMuted ?? false },
+                                set: hator.setMicrophoneMuted
+                            ))
+                        }
+                    }
+                    Section("Equalizer") {
+                        hatorSetting(hator, feature: .equalizer) {
+                            HatorEqualizerEditor(provider: hator)
+                        }
+                    }
+                    Section("Noise Control") {
+                        hatorSetting(hator, feature: .noise) {
+                            LabeledContent("Mode") {
+                                HatorModePicker(
+                                    label: "Noise control mode",
+                                    options: [HeadphoneNoiseMode.off, .noiseCancellation, .ambient],
+                                    selected: hator.noiseMode,
+                                    canChange: hator.canEdit(.noise),
+                                    title: { $0.title },
+                                    optionEnabled: { hator.supportedNoiseModes.contains($0) },
+                                    onSelect: hator.setNoiseMode
+                                )
+                                .frame(maxWidth: .infinity)
+                            }
+                        }
+                    }
+                } else if provider.capabilities.contains(.noiseControl) {
                     Section("Noise Control") {
                         Picker(
                             "Mode",
@@ -210,21 +426,31 @@ private struct GenericProviderSettingsView: View {
                     }
                 }
 
-                Section("Status") {
-                    LabeledContent("Connection") {
-                        Text(provider.connectionState.title).foregroundStyle(.secondary)
-                    }
-                    if let battery = provider.batteryPercent {
-                        LabeledContent("Battery") {
-                            HStack(spacing: 5) {
-                                Image(systemName: HeadphoneBatterySymbol.name(for: battery))
-                                if provider.isCharging == true { Image(systemName: "bolt.fill") }
-                                Text("\(battery)%").monospacedDigit()
-                            }
+                if let hator = provider as? HatorProvider {
+                    hatorAudioSection(hator)
+
+                    if settings.developerModeEnabled, let volume = hator.deviceVolumeRaw {
+                        Section("Diagnostics") {
+                            LabeledContent("Headset volume (raw)", value: String(volume))
                         }
                     }
-                    if let codec = provider.codecName {
-                        LabeledContent("Codec") { Text(codec).foregroundStyle(.secondary) }
+                } else {
+                    Section("Status") {
+                        LabeledContent("Connection") {
+                            Text(provider.connectionState.title).foregroundStyle(.secondary)
+                        }
+                        if let battery = provider.batteryPercent {
+                            LabeledContent("Battery") {
+                                HStack(spacing: 5) {
+                                    Image(systemName: HeadphoneBatterySymbol.name(for: battery))
+                                    if provider.isCharging == true { Image(systemName: "bolt.fill") }
+                                    Text("\(battery)%").monospacedDigit()
+                                }
+                            }
+                        }
+                        if let codec = provider.codecName {
+                            LabeledContent("Codec") { Text(codec).foregroundStyle(.secondary) }
+                        }
                     }
                 }
 
@@ -240,6 +466,145 @@ private struct GenericProviderSettingsView: View {
             .padding(.vertical, 8)
         }
         .navigationTitle(provider.vendorName)
+    }
+    @ViewBuilder
+    private func hatorAudioSection(_ hator: HatorProvider) -> some View {
+        let route = hator.connectionRoute
+        let outputFormat = systemAudio.devices.first {
+            HatorAudioRoute.forDevice($0) == route && (route == .wiredUSB || hator.belongsToCurrentHeadset($0))
+        }.flatMap(SystemAudioController.outputFormat(for:))
+        let microphoneFormat = route == .wiredUSB
+            ? systemAudio.inputDevices.first {
+                HatorAudioRoute.forDevice($0) == .wiredUSB
+            }.flatMap(SystemAudioController.inputFormat(for:))
+            : nil
+
+        if route != .none,
+            outputFormat != nil || microphoneFormat != nil || route == .bluetooth
+        {
+            Section("Audio — \(route.shortTitle)") {
+                if let outputFormat {
+                    LabeledContent("Output format", value: outputFormat)
+                }
+                if let microphoneFormat {
+                    LabeledContent("Microphone format", value: microphoneFormat)
+                }
+                if route == .bluetooth {
+                    LabeledContent("Supported codecs", value: "SBC, AAC, LDAC")
+                }
+            }
+        }
+    }
+
+    private func hatorSetting<Control: View>(
+        _ hator: HatorProvider, feature: HatorControlFeature,
+        @ViewBuilder control: () -> Control
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            control()
+                .disabled(!hator.canEdit(feature))
+                .opacity(hator.canEdit(feature) ? 1 : 0.55)
+                .help(hator.unavailabilityHint(feature) ?? "")
+            if let hint = hator.unavailabilityHint(feature) {
+                Text(hint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+}
+
+@MainActor
+private struct HatorEqualizerEditor: View {
+    @ObservedObject var provider: HatorProvider
+    @State private var draft: [Double] = Array(repeating: 0, count: 10)
+    @State private var hasEdits = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Picker(
+                "Preset",
+                selection: Binding(
+                    get: { provider.equalizer?.mode },
+                    set: { if let mode = $0 { provider.setEqualizerPreset(mode) } }
+                )
+            ) {
+                if provider.equalizer == nil {
+                    Text("Unknown").tag(nil as UInt8?)
+                }
+                ForEach(provider.equalizerPresets) { preset in
+                    Text(preset.title).tag(Optional(preset.id))
+                }
+            }
+
+            Text("Custom EQ · 10 bands")
+                .font(.subheadline.weight(.semibold))
+            ForEach(HatorDSP.frequencies.indices, id: \.self) { index in
+                HStack(spacing: 10) {
+                    Text("\(HatorDSP.frequencies[index]) Hz")
+                        .font(.caption)
+                        .frame(width: 69, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: {
+                                min(
+                                    Double(HatorDSP.editableRange.upperBound),
+                                    max(Double(HatorDSP.editableRange.lowerBound), draft[index]))
+                            },
+                            set: {
+                                draft[index] = $0; hasEdits = true
+                            }
+                        ), in: Double(HatorDSP.editableRange.lowerBound)...Double(HatorDSP.editableRange.upperBound),
+                        step: 1)
+                    Text(provider.equalizer == nil ? "—" : String(format: "%+d", Int(draft[index])))
+                        .monospacedDigit()
+                        .font(.caption)
+                        .frame(width: 32, alignment: .trailing)
+                }
+            }
+            HStack {
+                Button("Apply Custom EQ") {
+                    provider.setCustomEqualizer(draft.map { Int($0) })
+                    hasEdits = false
+                }
+                .disabled(
+                    provider.connectionState != .ready || !hasEdits
+                        || !draft.allSatisfy({ HatorDSP.editableRange.contains(Int($0)) }))
+                Button("Discard edits") { syncDraft() }
+                    .disabled(!hasEdits)
+            }
+            if draft.contains(where: { !HatorDSP.editableRange.contains(Int($0)) }) {
+                Text(
+                    "Stored gains outside the currently tested editing range are preserved. Adjust those bands before applying changes."
+                )
+                .font(.caption)
+                .foregroundStyle(.orange)
+            }
+            Text(
+                "Changes are confirmed by a fresh device read."
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        .onAppear(perform: syncDraft)
+        .onChange(of: provider.connectionRoute) { _, _ in syncDraft() }
+        .onChange(of: provider.equalizerPresets) { _, _ in
+            if !hasEdits { syncDraft() }
+        }
+        .onChange(of: provider.equalizer) { _, _ in
+            if !hasEdits { syncDraft() }
+        }
+    }
+
+    private func syncDraft() {
+        let values =
+            provider.equalizer?.mode == 8
+            ? provider.equalizer?.gains
+            : provider.equalizerPresets.first(where: { $0.id == 8 })?.gains
+        draft = (values?.count == 10 ? values ?? [] : Array(repeating: 0, count: 10))
+            .map(Double.init)
+        hasEdits = false
     }
 }
 

@@ -123,6 +123,7 @@ struct HeadBridgeApp: App {
     @StateObject private var bowersWilkins: BowersWilkinsProvider
     @StateObject private var sony: SonyMDRProvider
     @StateObject private var oppo: OppoProvider
+    @StateObject private var hator: HatorProvider
     @StateObject private var systemAudio: SystemAudioController
     @StateObject private var settings: AppSettings
     @StateObject private var hostEqualizer: HostEqualizerController
@@ -137,21 +138,24 @@ struct HeadBridgeApp: App {
         let bowersWilkins = BowersWilkinsProvider()
         let sony = SonyMDRProvider()
         let oppo = OppoProvider()
+        let hator = HatorProvider()
         let systemAudio = SystemAudioController()
         let settings = AppSettings()
         let hostEqualizer = HostEqualizerController(settings: settings, systemAudio: systemAudio)
         let updates = UpdateController()
         bowersWilkins.setDiagnosticsEnabled(settings.developerModeEnabled)
         sony.setDiagnosticsEnabled(settings.developerModeEnabled)
-        let manager = HeadphoneManager(providers: [bowersWilkins, sony, oppo])
-        let batteryHistory = BatteryHistoryStore(providers: [bowersWilkins, sony, oppo])
+        let manager = HeadphoneManager(providers: [bowersWilkins, sony, oppo, hator])
+        let batteryHistory = BatteryHistoryStore(providers: [bowersWilkins, sony, oppo, hator])
         manager.installAudioDeviceDiscovery(systemAudio: systemAudio)
+        hator.installAudioHandoff(systemAudio: systemAudio)
         manager.installVolumeSynchronization(settings: settings, systemAudio: systemAudio)
 
         _manager = StateObject(wrappedValue: manager)
         _bowersWilkins = StateObject(wrappedValue: bowersWilkins)
         _sony = StateObject(wrappedValue: sony)
         _oppo = StateObject(wrappedValue: oppo)
+        _hator = StateObject(wrappedValue: hator)
         _systemAudio = StateObject(wrappedValue: systemAudio)
         _settings = StateObject(wrappedValue: settings)
         _hostEqualizer = StateObject(wrappedValue: hostEqualizer)
@@ -175,6 +179,7 @@ struct HeadBridgeApp: App {
                 .environmentObject(bowersWilkins)
                 .environmentObject(sony)
                 .environmentObject(oppo)
+                .environmentObject(hator)
                 .environmentObject(systemAudio)
                 .environmentObject(settings)
                 .environmentObject(hostEqualizer)
@@ -211,6 +216,7 @@ struct HeadBridgeApp: App {
                 .environmentObject(bowersWilkins)
                 .environmentObject(sony)
                 .environmentObject(oppo)
+                .environmentObject(hator)
                 .environmentObject(systemAudio)
                 .environmentObject(settings)
                 .environmentObject(updates)

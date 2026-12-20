@@ -178,6 +178,23 @@ final class RPCCodecTests: XCTestCase {
         XCTAssertEqual(manager.recognizedDevices.first?.providerID, provider.providerID)
     }
 
+    @MainActor
+    func testAudioInventoryDoesNotReplayStalePairedDevicesToProviders() {
+        let provider = TestHeadphoneProvider()
+        let manager = HeadphoneManager(providers: [provider])
+        manager.applyBluetoothPairedDevices([
+            BluetoothPairedDevice(
+                id: "test", name: "Test Headphones", address: "AA:BB:CC:DD:EE:FF",
+                isConnected: true
+            )
+        ])
+        XCTAssertEqual(provider.pairedUpdateCount, 1)
+        manager.updateAudioConnectedDevices([])
+        manager.updateAudioConnectedDevices([])
+        XCTAssertEqual(provider.pairedUpdateCount, 1)
+        XCTAssertEqual(manager.recognizedDevices.map(\.name), ["Test Headphones"])
+    }
+
     func testExactANCRequestsRecoveredFromAPK() {
         XCTAssertEqual(BWRPC.request(BWRPCatalog.ancGet).hexString, "04 0B 12 01 03")
         XCTAssertEqual(
@@ -1128,6 +1145,7 @@ private final class TestHeadphoneProvider: ObservableObject, HeadphoneProvider {
     let supportedNoiseModes: [HeadphoneNoiseMode] = []
     let restoreOnConnectEnabled = false
     private(set) var disconnectCallCount = 0
+    private(set) var pairedUpdateCount = 0
 
     init(connectedDeviceID: String? = "test-device") {
         self.connectedDeviceID = connectedDeviceID
@@ -1149,6 +1167,7 @@ private final class TestHeadphoneProvider: ObservableObject, HeadphoneProvider {
     func matches(audioDevice: SystemAudioDevice) -> Bool { false }
     func recognizesBluetoothDevice(named name: String) -> Bool { name == "Test Headphones" }
     func updateAudioConnectedDevices(_ devices: [SystemAudioDevice]) {}
+    func updateBluetoothPairedDevices(_ devices: [BluetoothPairedDevice]) { pairedUpdateCount += 1 }
     func refresh() {}
     func disconnect() { disconnectCallCount += 1 }
     func setNoiseMode(_ mode: HeadphoneNoiseMode) {}
