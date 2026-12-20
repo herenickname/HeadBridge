@@ -324,6 +324,40 @@ final class RPCCodecTests: XCTestCase {
         }
     }
 
+    func testPx7S2eRequiresIdentityAndValidIntegerReadback() throws {
+        let profile = ANCWireProfile.px7S2e
+        for (index, mode) in ANCMode.allCases.enumerated() {
+            let raw = UInt8(index + 1)
+            let value = try XCTUnwrap(profile.wireValue(for: mode))
+            XCTAssertEqual(
+                BWRPC.request(BWRPCatalog.ancSet, payload: .int(Int64(value))),
+                Data([0x07, 0x0B, 0x92, 0x02, 0x03, 0x01, 0x00, raw])
+            )
+            let reply = try BWRPC.decode(Data([0x0C, 0x92, 1, 3, 0, 0, 1, 0, raw]))
+            XCTAssertEqual(profile.mode(from: reply.payload), mode)
+            let event = try BWRPC.decode(Data([0x0D, 0x92, 1, 3, 1, 0, raw]))
+            XCTAssertEqual(profile.mode(from: event.payload), mode)
+        }
+        for payload: MessagePackValue? in [nil, .int(0), .uint(4), .int(.min), .double(2.5), .bool(true), .string("1")]
+        {
+            XCTAssertNil(profile.mode(from: payload))
+        }
+        XCTAssertFalse(profile.canControl(hasValidRead: false, identity: .matches))
+        XCTAssertFalse(profile.canControl(hasValidRead: true, identity: .unknown))
+        XCTAssertFalse(profile.canControl(hasValidRead: true, identity: .mismatch))
+        XCTAssertTrue(profile.canControl(hasValidRead: true, identity: .matches))
+    }
+
+    func testANCProfileChangeDropsOnlyQueuedANCWrites() {
+        var queue = BWRPCWriteQueue(capacity: 3)
+        let setter = BWRPCPendingWrite(commandKey: BWRPCatalog.ancSet.key, commandName: "ANC", data: Data([3]))
+        let read = BWRPCPendingWrite(commandKey: BWRPCatalog.ancGet.key, commandName: "ANC read", data: Data())
+        queue.enqueue(setter)
+        queue.enqueue(read)
+        queue.remove(commandKey: BWRPCatalog.ancSet.key)
+        XCTAssertEqual(queue.items, [read])
+    }
+
     func testUnverifiedANCWireProfileNeitherReadsNorWrites() {
         for mode in ANCMode.allCases {
             XCTAssertNil(ANCWireProfile.unverified.wireValue(for: mode))
@@ -348,8 +382,22 @@ final class RPCCodecTests: XCTestCase {
                 advertisedName: "LE_BWHP", audioDeviceNames: ["Bowers & Wilkins Px8"]),
             .originalPx8
         )
-        // Other generically advertised models use values not confirmed here.
-        for name in ["Px8 S2", "Px7 S2", "Px7 S2e", "PX7", "Pi7 S2"] {
+        for name in [
+            "Px7 S2e", "PX7S2E", "Bowers & Wilkins Px7 S2e", "Alex’s Px7 S2e", "Alex's PX7 S2E",
+        ] {
+            XCTAssertFalse(BowersWilkinsProvider.isOriginalPx8Name(name))
+            for advertisement in ["LE_BWHP", "Px7 S2e", name] {
+                let profile = BowersWilkinsProvider.ancWireProfile(
+                    advertisedName: advertisement, audioDeviceNames: [name])
+                XCTAssertEqual(profile.wireValue(for: .off), 1, name)
+                XCTAssertEqual(profile.wireValue(for: .noiseCancellation), 2, name)
+                XCTAssertEqual(profile.wireValue(for: .passThrough), 3, name)
+            }
+        }
+        for name in [
+            "Px8 S2", "Px8 S3", "Px8 Pro", "Px7 S2", "Px7 S2 Pro", "Px7 S2e Pro",
+            "NotPx7S2e", "Px7 S2e2", "PX7", "Pi7 S2", "Px8 / Px7 S2e",
+        ] {
             XCTAssertEqual(
                 BowersWilkinsProvider.ancWireProfile(advertisedName: "LE_BWHP", audioDeviceNames: [name]),
                 .unverified,
@@ -362,6 +410,32 @@ final class RPCCodecTests: XCTestCase {
         )
         XCTAssertEqual(
             BowersWilkinsProvider.ancWireProfile(advertisedName: "LE_BWHP", audioDeviceNames: []),
+            .unverified
+        )
+    }
+
+    @MainActor
+    func testNamedAdvertisementsCannotOverrideConflictingAudioEvidence() {
+        for name in ["Px8 S3", "Px7 S2", "Px7 S2 Pro", "Px7 S2e Max", "NotPx7S2e"] {
+            XCTAssertEqual(
+                BowersWilkinsProvider.ancWireProfile(advertisedName: name, audioDeviceNames: [name]),
+                .unverified, name
+            )
+        }
+        for name in ["Px8", "Px7 S2e"] {
+            for outputs in [[], ["Px7 S3"], ["Px8", "Px7 S2e"], [name, name]] {
+                XCTAssertEqual(
+                    BowersWilkinsProvider.ancWireProfile(advertisedName: name, audioDeviceNames: outputs),
+                    .unverified
+                )
+            }
+        }
+        XCTAssertEqual(
+            BowersWilkinsProvider.ancWireProfile(advertisedName: "Px8 S2", audioDeviceNames: ["Px8 S2"]),
+            .standard
+        )
+        XCTAssertEqual(
+            BowersWilkinsProvider.ancWireProfile(advertisedName: "Px7 S3", audioDeviceNames: ["Px7 S2e"]),
             .unverified
         )
     }
