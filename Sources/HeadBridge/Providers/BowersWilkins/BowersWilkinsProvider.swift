@@ -22,36 +22,38 @@ enum ANCMode: Int, CaseIterable, Identifiable {
 enum ANCWireProfile: Equatable {
     /// Hardware-verified on Px7 S3: off 0, noise cancellation 1, pass-through 2.
     case standard
-    /// Hardware-verified on original Px8 (RPC software `0(20.0.2.0)`) and
-    /// Px7 S2 / Px7 S2e: off 1, noise cancellation 2, pass-through 3.
-    /// The devices reject 0 with device error 6.
+    /// One-based modes on the original Px8 and contributor-tested Px7 S2e.
     case originalPx8
+    case px7S2e
     /// A generically advertised model whose values have not been confirmed on
     /// hardware. Noise control stays hidden and nothing is written.
     case unverified
 
     func wireValue(for mode: ANCMode) -> Int? {
-        switch (self, mode) {
-        case (.standard, _): mode.rawValue
-        case (.originalPx8, .off): 1
-        case (.originalPx8, .noiseCancellation): 2
-        case (.originalPx8, .passThrough): 3
-        case (.unverified, _): nil
+        switch self {
+        case .standard: mode.rawValue
+        case .originalPx8, .px7S2e: mode.rawValue + 1
+        case .unverified: nil
         }
     }
 
     func mode(forWireValue value: Int) -> ANCMode? {
         switch self {
         case .standard: ANCMode(rawValue: value)
-        case .originalPx8:
-            switch value {
-            case 1: .off
-            case 2: .noiseCancellation
-            case 3: .passThrough
-            default: nil
-            }
+        case .originalPx8, .px7S2e: (1...3).contains(value) ? ANCMode(rawValue: value - 1) : nil
         case .unverified: nil
         }
+    }
+
+    func mode(from payload: MessagePackValue?) -> ANCMode? {
+        switch payload {
+        case .int, .uint: payload?.intValue.flatMap(mode(forWireValue:))
+        default: nil
+        }
+    }
+
+    func canControl(hasValidRead: Bool, identity: BWPeripheralAddressVerdict) -> Bool {
+        hasValidRead && self != .unverified && (self != .px7S2e || identity == .matches)
     }
 }
 
@@ -251,6 +253,10 @@ struct BWRPCWriteQueue {
         return .appended
     }
 
+    mutating func remove(commandKey: String) {
+        items.removeAll { $0.commandKey == commandKey }
+    }
+
     mutating func popFirst() -> BWRPCPendingWrite? {
         guard !items.isEmpty else { return nil }
         return items.removeFirst()
@@ -418,7 +424,17 @@ final class BowersWilkinsProvider: NSObject, ObservableObject {
     @Published private(set) var connectedName = "B&W Headphones"
 
     @Published private(set) var ancMode: ANCMode = .off
-    private var ancWireProfile: ANCWireProfile = .standard
+    @Published private var ancWireProfile: ANCWireProfile = .unverified
+    @Published private var hasValidANCRead = false
+    @Published private var connectedS2eAddress: String?
+
+    private var canControlANC: Bool {
+        let identity =
+            connectedS2eAddress.map {
+                Self.addressVerdict(reported: macAddress, pairedConnected: [$0])
+            } ?? .unknown
+        return ancWireProfile.canControl(hasValidRead: hasValidANCRead, identity: identity)
+    }
     private var connectedAdvertisedName: String?
     private var confirmedReads = BWConfirmedReads()
     private var connectedPairedAddresses: [String] = []
@@ -591,10 +607,15 @@ final class BowersWilkinsProvider: NSObject, ObservableObject {
     }
 
     func updateBluetoothPairedDevices(_ devices: [BluetoothPairedDevice]) {
-        connectedPairedAddresses =
-            devices
-            .filter { Self.isSupportedHeadphoneName($0.name) && ($0.isAudioConnected || $0.isConnected) }
-            .map(\.address)
+        let connected = devices.filter {
+            Self.isSupportedHeadphoneName($0.name) && ($0.isAudioConnected || $0.isConnected)
+        }
+        connectedPairedAddresses = connected.map(\.address)
+        let s2eAddress = connected.count == 1 && Self.isPx7S2eName(connected[0].name) ? connected[0].address : nil
+        if connectedS2eAddress != s2eAddress {
+            connectedS2eAddress = s2eAddress
+            if ancWireProfile == .px7S2e { writeQueue.remove(commandKey: BWRPCatalog.ancSet.key) }
+        }
         verifyGenericPeripheralIdentity()
     }
 
@@ -861,40 +882,54 @@ final class BowersWilkinsProvider: NSObject, ObservableObject {
     /// connection can start before the audio route is known.
     private func refreshANCWireProfile() {
         guard let connectedAdvertisedName else { return }
-        ancWireProfile = Self.ancWireProfile(
-            advertisedName: connectedAdvertisedName,
-            audioDeviceNames: audioConnectedDeviceNames
+        let next = Self.ancWireProfile(
+            advertisedName: connectedAdvertisedName, audioDeviceNames: audioConnectedDeviceNames
         )
+        guard next != ancWireProfile else { return }
+        ancWireProfile = next
+        hasValidANCRead = false
+        writeQueue.remove(commandKey: BWRPCatalog.ancSet.key)
+        if isReady, next != .unverified { refresh(BWRPCatalog.ancGet) }
     }
 
-    /// A generic advertisement does not identify the model, so the verified values
-    /// apply when the connected model is an original Px8 or Px7 S2 / Px7 S2e
-    /// (hardware-verified). Any other generically advertised model is unverified.
+    /// Discovery uses broad name hints. One-based ANC writes require a single,
+    /// matching audio model, even if the BLE advertisement names a model.
     static func ancWireProfile(advertisedName: String, audioDeviceNames: [String]) -> ANCWireProfile {
-        if isPx8OrPx7S2FamilyName(advertisedName) {
-            return .originalPx8
+        let generic = isGenericAdvertisedName(advertisedName)
+        if audioDeviceNames.count == 1, let audio = audioDeviceNames.first {
+            if isOriginalPx8Name(audio), generic || isOriginalPx8Name(advertisedName) { return .originalPx8 }
+            if isPx7S2eName(audio), generic || isPx7S2eName(advertisedName) { return .px7S2e }
         }
-        guard isGenericAdvertisedName(advertisedName) else { return .standard }
-        guard audioDeviceNames.count == 1, let audioName = audioDeviceNames.first,
-            isPx8OrPx7S2FamilyName(audioName)
-        else { return .unverified }
-        return .originalPx8
+        guard !generic else { return .unverified }
+        // Keep the existing standard profile for a model-named Px8 S2.
+        let advertised = BluetoothDeviceNameMatcher.normalized(advertisedName)
+        let px8S2 = ["px8s2", "bowerswilkinspx8s2"]
+        if px8S2.contains(advertised) {
+            guard audioDeviceNames.count == 1, let audio = audioDeviceNames.first,
+                px8S2.contains(BluetoothDeviceNameMatcher.normalized(audio))
+            else { return .unverified }
+            return .standard
+        }
+        if advertised.contains("px8") || advertised.contains("px7s2")
+            || audioDeviceNames.contains(where: { isPx7S2eName($0) || isOriginalPx8Name($0) })
+        {
+            return .unverified
+        }
+        return .standard
     }
 
     static func isOriginalPx8Name(_ name: String) -> Bool {
-        isPx8OrPx7S2FamilyName(name)
+        ["px8", "bowerswilkinspx8"].contains(BluetoothDeviceNameMatcher.normalized(name))
     }
 
-    static func isPx8OrPx7S2FamilyName(_ name: String) -> Bool {
-        let normalized = BluetoothDeviceNameMatcher.normalized(name)
-        if ["px8", "bowerswilkinspx8"].contains(normalized) ||
-           (normalized.contains("px8") && !normalized.contains("px8s2")) {
-            return true
-        }
-        if normalized.contains("px7s2") || normalized.contains("px7s2e") {
-            return true
-        }
-        return false
+    static func isPx7S2eName(_ name: String) -> Bool {
+        // Accept the possessive default name as well as a bare or branded model.
+        let lower = name.lowercased().replacingOccurrences(of: "’", with: "'")
+        let parts = lower.components(separatedBy: "'s ")
+        guard parts.count == 1 || (parts.count == 2 && !parts[0].isEmpty && !isSupportedHeadphoneName(parts[0])),
+            let model = parts.last
+        else { return false }
+        return ["px7s2e", "bowerswilkinspx7s2e"].contains(BluetoothDeviceNameMatcher.normalized(model))
     }
 
     private func displayName(for item: DiscoveredPeripheral) -> String {
@@ -1003,7 +1038,7 @@ final class BowersWilkinsProvider: NSObject, ObservableObject {
     }
 
     func setANC(_ mode: ANCMode) {
-        guard let wireValue = ancWireProfile.wireValue(for: mode) else { return }
+        guard isReady, canControlANC, let wireValue = ancWireProfile.wireValue(for: mode) else { return }
         ancMode = mode
         send(BWRPCatalog.ancSet, payload: .int(Int64(wireValue)))
         refresh(BWRPCatalog.ancGet)
@@ -1219,6 +1254,7 @@ final class BowersWilkinsProvider: NSObject, ObservableObject {
         let type: CBCharacteristicWriteType =
             characteristic.properties.contains(.write) ? .withResponse : .withoutResponse
         guard type == .withResponse || peripheral.canSendWriteWithoutResponse else { return }
+        if !canControlANC { writeQueue.remove(commandKey: BWRPCatalog.ancSet.key) }
         guard let pending = writeQueue.popFirst() else { return }
 
         writeInFlight = type == .withResponse
@@ -1376,6 +1412,7 @@ final class BowersWilkinsProvider: NSObject, ObservableObject {
     }
 
     private func clearPublishedDeviceState() {
+        hasValidANCRead = false
         ancMode = .off
         batteryPercent = nil
         isCharging = nil
@@ -1563,11 +1600,15 @@ final class BowersWilkinsProvider: NSObject, ObservableObject {
     }
 
     private func apply(_ message: BWRPCMessage, pairedRequest: BWPairedDeviceRequest?) {
-        guard let payload = message.payload else { return }
         let key = message.command.key
+        if key == BWRPCatalog.ancGet.key {
+            let mode = ancWireProfile.mode(from: message.payload)
+            hasValidANCRead = mode != nil
+            if let mode { ancMode = mode }
+            return
+        }
+        guard let payload = message.payload else { return }
         switch key {
-        case BWRPCatalog.ancGet.key:
-            if let value = payload.intValue, let mode = ancWireProfile.mode(forWireValue: value) { ancMode = mode }
         case BWRPCatalog.eqGet.key:
             if let values = payload.arrayValue?.compactMap(\.intValue), values.count >= 5 {
                 eqValues = Array(values.prefix(5))
@@ -2024,7 +2065,7 @@ extension BowersWilkinsProvider: HeadphoneProvider {
 
         var result: HeadphoneCapabilities = []
         if supports(BWRPCatalog.batteryPercentageGet) { result.insert(.battery) }
-        if supports(BWRPCatalog.ancGet), ancWireProfile != .unverified { result.insert(.noiseControl) }
+        if canControlANC { result.insert(.noiseControl) }
         if supports(BWRPCatalog.eqGet) { result.insert(.equalizer) }
         if supports(BWRPCatalog.wearGet) { result.insert(.wearSensor) }
         if supports(BWRPCatalog.spatialEnabledGet) { result.insert(.spatialAudio) }
