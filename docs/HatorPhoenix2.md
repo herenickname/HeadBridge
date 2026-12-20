@@ -2,9 +2,29 @@
 
 Status: **validated on contributor hardware (Phoenix 2 Wireless, firmware V0.0.116)**. On 2026-11-12 (headset firmware `V0.0.116`), HeadBridge connected over BLE while USB-dongle audio was active, read battery, ANC, EQ, Spatial, RGB and microphone state, and verified ANC, EQ, RGB and microphone-mute writes. On 2026-11-13, Spatial switching, radio-mode switching and automatic macOS audio handoff were additionally tested on the physical headset. On 2026-11-18, full power cycles, dongle unplug/replug, physical ANC and mute controls, ANC profile restoration, silent Spatial Audio, rapid Spatial switching and audible EQ changes over the dongle were validated. Real out-of-range radio loss remains untested. Direct wired USB-C audio enumeration and automatic macOS output selection have since been verified through physical cable unplug/replug; USB HID control in wired mode remains unverified.
 
+## Linking the control session
+
+The November hardware results below predate the December changes to endpoint
+selection and queued writes. Those changes have deterministic tests. Validation
+on two physical headsets and real out-of-range loss are still outstanding.
+
+A Core Bluetooth identifier cannot be inferred from a headset name, signal
+strength or the number of nearby devices. On first use, select the intended
+audio output in macOS and confirm the peripheral in HeadBridge Settings.
+Repeat for a USB receiver. The app stores the Bluetooth audio address or
+receiver serial separately for each link. A previously automatic association
+is ignored. If a saved headset is absent, use **Switch Headset…** to rescan.
+
+Only an explicit match can enable controls or restore a profile. Outputs
+linked to the same peripheral can share an authenticated session. If the
+default output is a speaker and the wireless endpoints disagree, select a
+specific headset output first. A radio change rechecks the available links
+when dequeued and after a fresh mode read. An invalid reply or a missing
+receiver cancels the change. A matching mode skips the redundant write.
+
 ## Audio output is not the control transport
 
-Phoenix 2 Wireless can present a Bluetooth audio output or a 2.4 GHz USB-dongle audio output (`379A:6303`). Both must resolve to **one physical headset** and one HATOR provider instance. The provider should use one authenticated Bluetooth LE control session for either audio route; do not open a separate BLE connection for each audio output, and do not assume the dongle implements JieLi RCSP over USB HID.
+Phoenix 2 Wireless can present a Bluetooth audio output or a 2.4 GHz USB-dongle audio output (`379A:6303`). Once linked to the same peripheral, both routes use one HATOR provider instance. The provider should use one authenticated Bluetooth LE control session for either audio route; do not open a separate BLE connection for each audio output, and do not assume the dongle implements JieLi RCSP over USB HID.
 
 Local hardware tests confirmed that the 2.4 GHz USB audio output remained selected and audio continued normally while authenticated BLE commands toggled headset RGB on/off, with successful independent readback. Repeated BLE reconnects and a controlled in-process reconnect also succeeded. The earlier RGB-over-dongle tests were conducted with the separate research prototype; the HeadBridge app has since independently confirmed RGB and microphone-mute SET/GET while the dongle is the active audio output. Full power-cycle tests subsequently passed on 2026-11-18; real out-of-range radio loss remains outstanding.
 
@@ -136,9 +156,8 @@ output was left untouched, both in-app radio directions retained Mac mini
 Speakers at four and ten seconds. Final headset mode and Mac default were
 restored to 2.4 GHz USB dongle.
 
-Longer reconnects, actual user-initiated output changes mid-transition,
-physical power loss, dongle unplug/replug and wired USB-C mode have not
-yet been tested.
+Longer reconnects and user-initiated output changes mid-transition remain
+untested. Subsequent power-cycle and USB tests are recorded below.
 
 ## Context-dependent capabilities
 

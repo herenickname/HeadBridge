@@ -301,7 +301,8 @@ private struct GenericProviderSettingsView: View {
                                     title: { $0.title },
                                     optionEnabled: hator.isRadioModeAvailable,
                                     optionTooltip: { mode in
-                                        hator.isRadioModeAvailable(mode) ? nil : "Connect the 2.4 GHz USB dongle first."
+                                        hator.isRadioModeAvailable(mode) ? nil
+                                            : "Connect and select the USB receiver, then link it to this headset."
                                     },
                                     onSelect: hator.setRadioMode
                                 )
@@ -330,14 +331,14 @@ private struct GenericProviderSettingsView: View {
                                         .controlSize(.small)
                                     }
                                 }
-                                Button("Scan Again") {
-                                    hator.rescanPeripherals()
+                                if hator.controlTargetLabel != nil {
+                                    Button("Scan Again") { hator.rescanPeripherals() }
+                                        .controlSize(.small)
                                 }
-                                .controlSize(.small)
-                            } else if let shortID = hator.shortConnectedIdentifier {
-                                LabeledContent("Control link") {
+                            } else if hator.hasExplicitBinding {
+                                LabeledContent(hator.controlTargetLabel ?? "Control link") {
                                     HStack(spacing: 8) {
-                                        Text(shortID)
+                                        Text(hator.shortConnectedIdentifier ?? "Waiting…")
                                             .font(.caption.monospaced())
                                             .foregroundStyle(.secondary)
                                         Button("Switch Headset…") {
@@ -470,7 +471,7 @@ private struct GenericProviderSettingsView: View {
     private func hatorAudioSection(_ hator: HatorProvider) -> some View {
         let route = hator.connectionRoute
         let outputFormat = systemAudio.devices.first {
-            HatorAudioRoute.forDevice($0) == route
+            HatorAudioRoute.forDevice($0) == route && (route == .wiredUSB || hator.belongsToCurrentHeadset($0))
         }.flatMap(SystemAudioController.outputFormat(for:))
         let microphoneFormat = route == .wiredUSB
             ? systemAudio.inputDevices.first {

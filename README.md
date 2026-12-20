@@ -188,9 +188,27 @@ Only the Air5s write table is verified; other OPPO Enco models are recognized an
 
 ### HATOR Phoenix 2 Wireless
 
-HATOR Phoenix 2 Wireless uses one authenticated BLE control connection for both Bluetooth audio and the verified JieLi USB 2.4 GHz dongle. It supports ANC/Transparency/Off, nine EQ presets and a ten-band Custom EQ editor, battery status, read-only headset volume, RGB and microphone mute; all writes are followed by readback. The headset's Spatial Audio setting is **available only when Bluetooth is the selected audio output** and is disabled and blocked for the USB dongle and wired USB. When Bluetooth audio is selected, HeadBridge automatically activates a short, completely silent audio stream on that output if no audio is playing, keeps it active through the Spatial Audio write and readback, then stops it. It never changes the default audio output or captures audio samples; when music is already playing, no extra stream is created. Spatial Audio switches optimistically in Settings and the menu bar: rapid ON/OFF taps immediately update the visible state, coalesce to the latest request, and serialize any necessary BLE writes without restarting the temporary silent stream. If verification fails or the request is cancelled, the UI returns to the last confirmed headset state. ANC/EQ and RGB/microphone commands have been tested on physical headphones with USB audio selected. The custom editor limits changes to ±12 per band; audible EQ changes through the dongle were confirmed with a controlled A/B tone test. Bluetooth Spatial Audio was verified with both normal and temporary silent playback, including rapid repeated toggles. Power cycles, dongle removal/reinsertion, physical ANC/mute notifications and restoration of differing saved settings were verified. Real out-of-range radio loss and multi-hour endurance remain untested. USB HID writes and firmware updates are not implemented. See [implementation notes](docs/HatorPhoenix2.md).
+Pair the headset with macOS and choose its audio output. In **HeadBridge
+Settings → Headphones → HATOR PHOENIX 2**, select the nearby headset to
+link its Bluetooth LE controls. If you see several candidates, switch off
+the other headsets and scan again. The app remembers your choice on this Mac.
+Use **Switch Headset…** to replace a saved link.
 
-HATOR Settings and the menu-bar popover also offer a verified **Bluetooth / 2.4 GHz dongle** radio-mode selector (JieLi manufacturer field `FF/07`, values 0 and 1). It reads the physical mode, follows Mode-button notifications, and checks a fresh device readback after switching. When HATOR was the selected macOS output, HeadBridge selects the corresponding new HATOR output when available; when another output was selected, it preserves that choice even if macOS automatically selects reconnected Bluetooth audio. The Settings status displays the actual Core Audio format (sample rate and channel count); this is **not** the radio codec. HATOR supports Bluetooth SBC, AAC and LDAC, but the current negotiated codec and the dongle's proprietary over-the-air codec have not been verified through a public macOS interface. Both directions were tested end-to-end through HeadBridge with HATOR selected as the macOS default output. Both directions were also tested with Mac mini Speakers selected: the system output remained on the speakers throughout, while the headset radio switched and verified its final state. A controlled simulation of macOS unexpectedly selecting the USB HATOR output during a non-HATOR handoff confirmed that HeadBridge promptly restored the previously selected Mac speakers. Wired USB-C is now detected as a separate digital Core Audio route using USB device metadata from IOKit, without hardcoded serial numbers. All detected HATOR audio endpoints are grouped into one menu row, with wired USB-C taking priority when the cable is attached. Wired mode disables vendor controls and shows the available audio format. The cable automatically activates wired audio, but no unverified wired-mode RCSP command or USB HID control is sent.
+If you also use the 2.4 GHz receiver, select its output in macOS and link it
+to the same headset once. The menu groups the linked routes. Wireless mode
+changes follow the headset when it was the selected output and preserve a
+separate output such as the Mac speakers. A receiver must be present and
+linked before HeadBridge can switch to it.
+
+- Bluetooth and dongle audio support battery, noise control, nine EQ presets,
+  ten custom EQ bands, RGB and microphone mute. Controls use BLE readback.
+- Spatial Audio requires the Bluetooth output. When playback is idle, HeadBridge
+  briefly plays silence through that output while it verifies the change.
+- Wired USB-C offers audio and format information only. No HID writes are sent.
+
+A contributor tested the controls on firmware `V0.0.116`. The subsequent
+binding and queue changes have automated coverage and await hardware retesting.
+See the [hardware notes](docs/HatorPhoenix2.md) for details.
 
 ## Known limitations
 

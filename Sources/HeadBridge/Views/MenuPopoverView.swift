@@ -18,14 +18,25 @@ enum MenuAudioOutputGrouping {
         _ device: SystemAudioDevice, among devices: [SystemAudioDevice]
     ) -> String {
         let route = HatorAudioRoute.forDevice(device)
-        return route == .none ? device.name : "\(device.name) · \(route.shortTitle)"
+        guard route != .none else { return device.name }
+        let title = "\(device.name) · \(route.shortTitle)"
+        guard devices.filter({ HatorAudioRoute.forDevice($0) == route }).count > 1 else { return title }
+        let identifier = HatorIdentityPolicy.normalizedMAC(from: device.uid)
+            ?? HatorUSBDeviceInventory.serial(fromCoreAudioUID: device.uid) ?? device.uid
+        return "\(title) …\(identifier.suffix(5))"
     }
 
     static func visibleOutputs(
         _ devices: [SystemAudioDevice],
         selectedID: AudioDeviceID?,
-        hatorRadioMode: HatorRadioMode?
+        hatorRadioMode: HatorRadioMode?,
+        linked: (SystemAudioDevice) -> Bool = { _ in true }
     ) -> [SystemAudioDevice] {
+        let routes = devices.map(HatorAudioRoute.forDevice).filter { $0 != .none }
+        guard Set(routes).count == routes.count else { return devices }
+        if !routes.contains(.wiredUSB),
+            devices.contains(where: { HatorAudioRoute.forDevice($0).isWireless && !linked($0) })
+        { return devices }
         guard let representative = HatorAudioRoute.preferredDevice(
             devices, selectedID: selectedID, radioMode: hatorRadioMode
         ) else { return devices }
@@ -37,10 +48,6 @@ enum MenuAudioOutputGrouping {
             return representative
         }
     }
-}
-
-private extension SystemAudioDevice {
-    var menuOutputRowID: MenuAudioOutputGrouping.RowID { MenuAudioOutputGrouping.rowID(self) }
 }
 
 struct MenuPopoverView: View {
@@ -253,7 +260,7 @@ struct MenuPopoverView: View {
         let visibleOutputs = MenuAudioOutputGrouping.visibleOutputs(
             systemAudio.devices,
             selectedID: systemAudio.defaultDeviceID,
-            hatorRadioMode: hator.confirmedRadioMode
+            hatorRadioMode: hator.confirmedRadioMode, linked: hator.belongsToCurrentHeadset
         )
         return VStack(alignment: .leading, spacing: 4) {
             Text("Output")
@@ -269,7 +276,7 @@ struct MenuPopoverView: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
             } else {
-                ForEach(visibleOutputs, id: \.menuOutputRowID) { device in
+                ForEach(visibleOutputs) { device in
                     outputDevice(device)
                 }
             }
@@ -336,7 +343,9 @@ struct MenuPopoverView: View {
                         .font(.system(size: 14))
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
-                    if let provider, let battery = provider.batteryPercent {
+                    if let provider, let battery = provider.batteryPercent,
+                        provider.providerID != hator.providerID || hator.belongsToCurrentHeadset(device)
+                    {
                         HStack(spacing: 4) {
                             Image(systemName: HeadphoneBatterySymbol.name(for: battery))
                             if provider.isCharging == true {

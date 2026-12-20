@@ -9,7 +9,8 @@ final class HatorProtocolTests: XCTestCase {
         XCTAssertFalse(HatorRestoreProfile.needsRestore(false, current: nil))
         XCTAssertTrue(HatorRestoreProfile.needsRestore(false, current: true))
         XCTAssertTrue(HatorRestoreProfile.needsRestore(true, current: false))
-        XCTAssertFalse(HatorRestoreProfile.needsRestore(HeadphoneNoiseMode.noiseCancellation, current: .noiseCancellation))
+        XCTAssertFalse(
+            HatorRestoreProfile.needsRestore(HeadphoneNoiseMode.noiseCancellation, current: .noiseCancellation))
         XCTAssertTrue(HatorRestoreProfile.needsRestore(HeadphoneNoiseMode.noiseCancellation, current: .off))
         let gains = Array(repeating: 0, count: 10)
         let saved = HatorEqualizerState(mode: 8, gains: gains)
@@ -516,6 +517,34 @@ final class HatorProtocolTests: XCTestCase {
         )
     }
 
+    func testMenuLeavesUnlinkedAndDuplicateOutputsSelectable() {
+        let bt = SystemAudioDevice(
+            id: 1, uid: "AA-BB-CC-DD-EE-FF:output", name: "HATOR PHOENIX 2",
+            transportType: kAudioDeviceTransportTypeBluetooth
+        )
+        let other = SystemAudioDevice(
+            id: 2, uid: "11-22-33-44-55-66:output", name: bt.name,
+            transportType: kAudioDeviceTransportTypeBluetooth
+        )
+        let usb = SystemAudioDevice(
+            id: 3, uid: "AppleUSBAudioEngine:Jieli Technology:USB Composite Device:SER1:1",
+            name: bt.name, transportType: kAudioDeviceTransportTypeUSB, usbDeviceClass: 0x00
+        )
+        XCTAssertEqual(
+            MenuAudioOutputGrouping.visibleOutputs(
+                [bt, usb], selectedID: bt.id, hatorRadioMode: .dongle, linked: { $0 == bt }
+            ), [bt, usb]
+        )
+        XCTAssertEqual(
+            MenuAudioOutputGrouping.visibleOutputs([bt, other], selectedID: other.id, hatorRadioMode: .bluetooth),
+            [bt, other]
+        )
+        XCTAssertNotEqual(
+            MenuAudioOutputGrouping.displayName(bt, among: [bt, other]),
+            MenuAudioOutputGrouping.displayName(other, among: [bt, other])
+        )
+    }
+
     func testMenuGroupsAllThreeRoutesAndPrefersConnectedWiredUSB() {
         let usbPrefix = "AppleUSBAudioEngine:Jieli Technology:USB Composite Device:"
         let bt = SystemAudioDevice(
@@ -569,24 +598,30 @@ final class HatorProtocolTests: XCTestCase {
     }
 
     func testHatorConnectionModeAndControlAvailability() {
-        XCTAssertEqual(HatorAudioRoute.connectionRoute(
-            available: [.wiredUSB, .usbDongle, .bluetooth], active: .usbDongle, radioMode: .dongle
-        ), .wiredUSB)
-        XCTAssertEqual(HatorAudioRoute.connectionRoute(
-            available: [.wiredUSB], active: .none, radioMode: nil
-        ), .wiredUSB)
-        XCTAssertEqual(HatorAudioRoute.connectionRoute(
-            available: [.usbDongle, .bluetooth], active: .bluetooth, radioMode: .dongle
-        ), .usbDongle)
-        XCTAssertEqual(HatorAudioRoute.connectionRoute(
-            available: [.usbDongle, .bluetooth], active: .none, radioMode: .bluetooth
-        ), .bluetooth)
-        XCTAssertEqual(HatorAudioRoute.connectionRoute(
-            available: [.usbDongle], active: .none, radioMode: nil
-        ), .usbDongle)
-        XCTAssertEqual(HatorAudioRoute.connectionRoute(
-            available: [], active: .usbDongle, radioMode: .dongle
-        ), .none)
+        XCTAssertEqual(
+            HatorAudioRoute.connectionRoute(
+                available: [.wiredUSB, .usbDongle, .bluetooth], active: .usbDongle, radioMode: .dongle
+            ), .wiredUSB)
+        XCTAssertEqual(
+            HatorAudioRoute.connectionRoute(
+                available: [.wiredUSB], active: .none, radioMode: nil
+            ), .wiredUSB)
+        XCTAssertEqual(
+            HatorAudioRoute.connectionRoute(
+                available: [.usbDongle, .bluetooth], active: .bluetooth, radioMode: .dongle
+            ), .usbDongle)
+        XCTAssertEqual(
+            HatorAudioRoute.connectionRoute(
+                available: [.usbDongle, .bluetooth], active: .none, radioMode: .bluetooth
+            ), .bluetooth)
+        XCTAssertEqual(
+            HatorAudioRoute.connectionRoute(
+                available: [.usbDongle], active: .none, radioMode: nil
+            ), .usbDongle)
+        XCTAssertEqual(
+            HatorAudioRoute.connectionRoute(
+                available: [], active: .usbDongle, radioMode: .dongle
+            ), .none)
         for feature in HatorControlFeature.allCases {
             XCTAssertTrue(feature.supports(.bluetooth))
             XCTAssertFalse(feature.supports(.wiredUSB))
@@ -756,7 +791,32 @@ final class HatorProtocolTests: XCTestCase {
         )
     }
 
-    func testIdentityPolicySingleHeadsetUnambiguousAndDetectsMismatchedAudioMAC() {
+    func testSingleUnverifiedBLEAdvertiserCannotReceiveControlsOrRestore() {
+        let paired = BluetoothPairedDevice(
+            id: "aa-bb-cc-dd-ee-ff", name: "HATOR PHOENIX 2", address: "AA-BB-CC-DD-EE-FF",
+            isConnected: true, isAudioConnected: true
+        )
+        let audio = SystemAudioDevice(
+            id: 1, uid: "AA-BB-CC-DD-EE-FF:output", name: paired.name,
+            transportType: kAudioDeviceTransportTypeBluetooth
+        )
+        let neighbor = HatorBLECandidate(id: UUID(), name: paired.name, rssi: -30)
+        for cache in [nil, HatorBLEBinding(peripheralID: neighbor.id, source: .automatic)] {
+            let resolution = HatorIdentityPolicy.resolveTarget(
+                pairedDevices: [paired], audioDevices: [audio], activeAudioDevice: audio, bindingLookup: { _ in cache }
+            )
+            guard case .resolved(let target) = resolution else { return XCTFail("Missing audio target") }
+            XCTAssertNil(target.preferredPeripheralID)
+            XCTAssertFalse(target.accepts(neighbor.id))
+            XCTAssertEqual(
+                HatorIdentityPolicy.discoveryDecision(
+                    target: target, candidates: [neighbor], settleWindowElapsed: true),
+                .ambiguous([neighbor])
+            )
+        }
+    }
+
+    func testSingleHeadsetDoesNotLendItsBindingToAReceiverOrAnotherAddress() {
         let pairedA = BluetoothPairedDevice(
             id: "aa-bb-cc-dd-ee-ff", name: "HATOR PHOENIX 2", address: "AA-BB-CC-DD-EE-FF",
             isConnected: true, isAudioConnected: true
@@ -778,28 +838,26 @@ final class HatorProtocolTests: XCTestCase {
         XCTAssertEqual(HatorIdentityPolicy.normalizedMAC(from: "aa:bb:cc:dd:ee:ff"), "aa:bb:cc:dd:ee:ff")
         XCTAssertNil(HatorIdentityPolicy.normalizedMAC(from: "HATOR-Bluetooth"))
 
-        let cachedUUID = UUID()
-        let btResolution = HatorIdentityPolicy.resolveTarget(
-            pairedDevices: [pairedA], audioDevices: [btA, dongle], activeAudioDevice: btA,
-            bindingLookup: { key in
-                key == "bt:aa:bb:cc:dd:ee:ff" ? HatorBLEBinding(peripheralID: cachedUUID, source: .automatic) : nil
-            }
+        let id = UUID()
+        let binding = HatorBLEBinding(peripheralID: id, source: .explicit)
+        func resolve(_ active: SystemAudioDevice?, receiver: HatorBLEBinding?) -> HatorIdentityResolution {
+            HatorIdentityPolicy.resolveTarget(
+                pairedDevices: [pairedA], audioDevices: [btA, dongle], activeAudioDevice: active,
+                bindingLookup: { $0 == "bt:aa:bb:cc:dd:ee:ff" ? binding : receiver }
+            )
+        }
+        let btTarget = HatorBLEConnectionTarget(targetKey: "bt:aa:bb:cc:dd:ee:ff", preferredPeripheralID: id)
+        XCTAssertEqual(resolve(btA, receiver: nil), .resolved(btTarget))
+        XCTAssertEqual(
+            resolve(dongle, receiver: nil),
+            .resolved(HatorBLEConnectionTarget(targetKey: "dongle:ser1", preferredPeripheralID: nil))
         )
-        let dongleResolution = HatorIdentityPolicy.resolveTarget(
-            pairedDevices: [pairedA], audioDevices: [dongle], activeAudioDevice: dongle,
-            bindingLookup: { key in
-                key == "bt:aa:bb:cc:dd:ee:ff" ? HatorBLEBinding(peripheralID: cachedUUID, source: .automatic) : nil
+        XCTAssertEqual(resolve(nil, receiver: binding), .resolved(btTarget))
+        for receiver in [nil, HatorBLEBinding(peripheralID: UUID(), source: .explicit)] {
+            guard case .ambiguousEndpoint = resolve(nil, receiver: receiver) else {
+                return XCTFail("Unrelated endpoints need a selected audio output")
             }
-        )
-        let expected = HatorIdentityResolution.resolved(
-            HatorBLEConnectionTarget(
-                targetKey: "bt:aa:bb:cc:dd:ee:ff",
-                preferredPeripheralID: cachedUUID,
-                preferredIsExplicit: false,
-                requireExplicitSelection: false
-            ))
-        XCTAssertEqual(btResolution, expected)
-        XCTAssertEqual(dongleResolution, expected)
+        }
 
         // Mismatched Bluetooth audio MAC never binds to the other paired unit.
         let mismatch = HatorIdentityPolicy.resolveTarget(
@@ -813,24 +871,38 @@ final class HatorProtocolTests: XCTestCase {
         }
     }
 
+    func testReplacingReceiverPreservesBluetoothButRetiresPreviousReceiver() {
+        let suite = "HatorBindings.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let first = HatorBLEBinding(peripheralID: UUID(), source: .explicit)
+        let other = HatorBLEBinding(peripheralID: UUID(), source: .explicit)
+        HatorDeviceBindingStore.save(first, for: "bt:a", defaults: defaults)
+        HatorDeviceBindingStore.save(first, for: "dongle:a", defaults: defaults)
+        HatorDeviceBindingStore.save(other, for: "dongle:b", defaults: defaults)
+        HatorDeviceBindingStore.save(first, for: "dongle:c", defaults: defaults)
+        XCTAssertNil(HatorDeviceBindingStore.binding(for: "dongle:a", defaults: defaults))
+        XCTAssertEqual(HatorDeviceBindingStore.binding(for: "bt:a", defaults: defaults), first)
+        XCTAssertEqual(HatorDeviceBindingStore.binding(for: "dongle:b", defaults: defaults), other)
+        XCTAssertEqual(HatorDeviceBindingStore.binding(for: "dongle:c", defaults: defaults), first)
+    }
+
     func testIdentityPolicyTwoIdenticalNamesNearbyBlocksAutomaticConnection() {
         let target = HatorBLEConnectionTarget(
             targetKey: "bt:aa:bb:cc:dd:ee:ff",
-            preferredPeripheralID: nil,
-            preferredIsExplicit: false,
-            requireExplicitSelection: false
+            preferredPeripheralID: nil
         )
         let first = HatorBLECandidate(id: UUID(), name: "HATOR PHOENIX 2", rssi: -48)
         let second = HatorBLECandidate(id: UUID(), name: "HATOR PHOENIX 2", rssi: -55)
 
-        // Wait for the settle window before connecting to a lone match.
+        // Collect candidates, then require selection even for a lone match.
         XCTAssertEqual(
             HatorIdentityPolicy.discoveryDecision(target: target, candidates: [first], settleWindowElapsed: false),
             .keepScanning
         )
         XCTAssertEqual(
             HatorIdentityPolicy.discoveryDecision(target: target, candidates: [first], settleWindowElapsed: true),
-            .connect(first.id)
+            .ambiguous([first])
         )
 
         // Two identically named Phoenix 2 units nearby must block auto-connect.
@@ -838,7 +910,7 @@ final class HatorProtocolTests: XCTestCase {
             HatorIdentityPolicy.discoveryDecision(
                 target: target, candidates: [second, first], settleWindowElapsed: false
             ),
-            .ambiguous([first, second])
+            .keepScanning
         )
         XCTAssertEqual(
             HatorIdentityPolicy.discoveryDecision(
@@ -878,26 +950,12 @@ final class HatorProtocolTests: XCTestCase {
         // Legacy single global UUID is ignored and never reused.
         XCTAssertNil(HatorDeviceBindingStore.binding(for: "bt:aa:bb:cc:dd:ee:ff", defaults: defaults))
 
-        // An automatic cache from single-headset usage is evicted on stale failure.
+        // A stale automatic cache cannot authorize a connection, even if reachable.
         HatorDeviceBindingStore.save(
             HatorBLEBinding(peripheralID: uuidA, source: .automatic),
-            for: "bt:aa:bb:cc:dd:ee:ff",
-            defaults: defaults
+            for: "bt:aa:bb:cc:dd:ee:ff", defaults: defaults
         )
         XCTAssertNil(defaults.string(forKey: "HeadBridge.HatorPhoenix2.BLEUUID"))
-        XCTAssertTrue(
-            HatorDeviceBindingStore.evictAutomaticBinding(
-                matching: uuidA, for: "bt:aa:bb:cc:dd:ee:ff", defaults: defaults
-            )
-        )
-        XCTAssertNil(HatorDeviceBindingStore.binding(for: "bt:aa:bb:cc:dd:ee:ff", defaults: defaults))
-
-        // Re-seed an automatic cache for unit A, then evaluate with two paired headsets.
-        HatorDeviceBindingStore.save(
-            HatorBLEBinding(peripheralID: uuidA, source: .automatic),
-            for: "bt:aa:bb:cc:dd:ee:ff",
-            defaults: defaults
-        )
         let unresolvedA = HatorIdentityPolicy.resolveTarget(
             pairedDevices: [pairedA, pairedB], audioDevices: [btA, btB], activeAudioDevice: btA,
             bindingLookup: { HatorDeviceBindingStore.binding(for: $0, defaults: defaults) }
@@ -906,10 +964,8 @@ final class HatorProtocolTests: XCTestCase {
             return XCTFail("Expected resolved target for btA")
         }
         XCTAssertEqual(targetA.targetKey, "bt:aa:bb:cc:dd:ee:ff")
-        XCTAssertTrue(targetA.requireExplicitSelection)
-        XCTAssertFalse(targetA.preferredIsExplicit)
         XCTAssertNil(targetA.preferredPeripheralID)
-        XCTAssertNil(HatorIdentityPolicy.shouldAllowCachedDirectConnect(target: targetA))
+        XCTAssertFalse(targetA.accepts(uuidA))
 
         // Even a single nearby advertiser cannot auto-connect while explicit selection is required.
         let candidateA = HatorBLECandidate(id: uuidA, name: "HATOR PHOENIX 2", rssi: -50)
@@ -927,12 +983,6 @@ final class HatorProtocolTests: XCTestCase {
             for: "bt:11:22:33:44:55:66",
             defaults: defaults
         )
-        // Evicting automatic cache never removes an explicit user binding.
-        XCTAssertFalse(
-            HatorDeviceBindingStore.evictAutomaticBinding(
-                matching: uuidB, for: "bt:11:22:33:44:55:66", defaults: defaults
-            )
-        )
         let boundB = HatorIdentityPolicy.resolveTarget(
             pairedDevices: [pairedA, pairedB], audioDevices: [btA, btB], activeAudioDevice: btB,
             bindingLookup: { HatorDeviceBindingStore.binding(for: $0, defaults: defaults) }
@@ -940,7 +990,9 @@ final class HatorProtocolTests: XCTestCase {
         guard case .resolved(let targetB) = boundB else {
             return XCTFail("Expected resolved target for btB")
         }
-        XCTAssertEqual(HatorIdentityPolicy.shouldAllowCachedDirectConnect(target: targetB), uuidB)
+        XCTAssertEqual(targetB.preferredPeripheralID, uuidB)
+        XCTAssertTrue(targetB.accepts(uuidB))
+        XCTAssertFalse(targetB.accepts(uuidA))
         XCTAssertEqual(
             HatorIdentityPolicy.discoveryDecision(
                 target: targetB, candidates: [candidateA], settleWindowElapsed: true
@@ -976,6 +1028,20 @@ final class HatorProtocolTests: XCTestCase {
         } else {
             XCTFail("Expected ambiguousEndpoint when two dongles are present and neither is selected")
         }
+        XCTAssertFalse(HatorRadioMode.dongle.isAvailable(with: [dongle1, dongle2]))
+        XCTAssertNil(
+            HatorAudioHandoffPolicy.preferredOutput(
+                startedWithHator: true, target: .dongle, originalOutputUID: btA.uid,
+                devices: [dongle1, dongle2], currentID: btA.id
+            )
+        )
+        guard
+            case .ambiguousEndpoint = HatorIdentityPolicy.resolveTarget(
+                pairedDevices: [pairedA], audioDevices: [dongle2], activeAudioDevice: dongle1,
+                bindingLookup: { _ in nil }
+            )
+        else { return XCTFail("A disappeared receiver cannot control a replacement") }
+
         let dongle1Target = HatorIdentityPolicy.resolveTarget(
             pairedDevices: [pairedA], audioDevices: [dongle1, dongle2, speakers],
             activeAudioDevice: dongle1, bindingLookup: { _ in nil }
@@ -985,9 +1051,7 @@ final class HatorProtocolTests: XCTestCase {
             .resolved(
                 HatorBLEConnectionTarget(
                     targetKey: "dongle:ser1",
-                    preferredPeripheralID: nil,
-                    preferredIsExplicit: false,
-                    requireExplicitSelection: true
+                    preferredPeripheralID: nil
                 ))
         )
     }

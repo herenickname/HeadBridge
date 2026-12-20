@@ -154,6 +154,14 @@ final class HeadphoneManager: ObservableObject {
             )
         }
 
+        // The HATOR page follows the selected audio endpoint. Do not present
+        // several identical Settings rows controlling the same live session.
+        if let hator = providers.first(where: { $0 is HatorProvider }),
+            let first = recognized.first(where: { $0.providerID == hator.providerID })
+        {
+            recognized.removeAll { $0.providerID == hator.providerID && $0.id != first.id }
+        }
+
         // USB-dongle audio can be present while the Bluetooth device is not in
         // the paired inventory. Expose one physical-device entry, never one per route.
         for audio in lastAudioDevices {
